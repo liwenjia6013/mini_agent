@@ -1,6 +1,8 @@
 # mini_agent
 
-Python port of [`@pi/agent-core`](../../pi_tool/packages/agent-core) — one agent loop, seven tools, **stdlib only** (no SDK, no deps).
+参考 pi-agent 的思想，用 Python 重写：一个 agent loop、七个工具，**只用标准库**（没有 SDK，没有依赖）。
+
+Python port of `@pi/agent-core` — one agent loop, seven tools, **stdlib only** (no SDK, no deps).
 
 ```
 mini_agent/
