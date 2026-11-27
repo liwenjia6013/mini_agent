@@ -1,0 +1,539 @@
+"""Default tool surface: read / write / edit / bash."""
+from __future__ import annotations
+
+import fnmatch
+import locale
+import os
+import re
+import subprocess
+import time
+
+__all__ = [
+    "TOOL_NAMES",
+    "build_tools",
+    "create_bash_tool",
+    "create_edit_tool",
+    "create_find_tool",
+    "create_grep_tool",
+    "create_ls_tool",
+    "create_read_tool",
+    "create_write_tool",
+    "default_tools",
+]
+
+MAX_LINES = 2000
+MAX_BYTES = 128 * 1024
+MAX_OUTPUT = 64 * 1024
+
+
+def _resolve(cwd: str, target: str) -> str:
+    return os.path.abspath(target if os.path.isabs(target) else os.path.join(cwd, target))
+
+
+def _err(content: str) -> dict:
+    return {"content": content, "isError": True}
+
+
+# ---------------------------------------------------------------- read
+def _read(args: dict, ctx) -> dict:
+    path = _resolve(ctx.cwd, str(args.get("path", "")))
+    if not os.path.exists(path):
+        return _err(f"File not found: {path}")
+    if os.path.isdir(path):
+        return _err(f"{path} is a directory, not a file.")
+    with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+        lines = fh.read().split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # trailing newline is not an extra line
+
+    start = max(1, int(args.get("offset") or 1))
+    count = max(1, min(int(args.get("limit") or MAX_LINES), MAX_LINES))
+    chunk = lines[start - 1 : start - 1 + count]
+    text = "\n".join(f"{start + i}\t{line}" for i, line in enumerate(chunk))
+    truncated = start - 1 + len(chunk) < len(lines)
+    if len(text.encode("utf-8")) > MAX_BYTES:
+        text = text.encode("utf-8")[:MAX_BYTES].decode("utf-8", "replace")
+        truncated = True
+    if truncated:
+        text += f"\n[output truncated — continue with offset={start + len(chunk)}]"
+    return {"content": text, "details": {"path": path, "totalLines": len(lines)}}
+
+
+def create_read_tool() -> dict:
+    return {
+        "name": "read",
+        "description": (
+            f"Read a file's contents. Supports offset (1-based start line) and limit. Output is truncated at "
+            f"{MAX_LINES} lines or {MAX_BYTES // 1024}KB; keep reading with a larger offset when you need the rest."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute or workspace-relative file path"},
+                "offset": {"type": "number", "description": "1-based line to start from"},
+                "limit": {"type": "number", "description": "Maximum number of lines to return"},
+            },
+            "required": ["path"],
+        },
+        "execute": _read,
+    }
+
+
+# --------------------------------------------------------------- write
+def _write(args: dict, ctx) -> dict:
+    if not isinstance(args.get("content"), str):
+        return _err("write requires a string `content`.")
+    if ctx.abort.is_set():
+        return _err("Aborted.")
+    path = _resolve(ctx.cwd, str(args.get("path", "")))
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    existed = os.path.exists(path)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(args["content"])
+    return {"content": f"{'Overwrote' if existed else 'Created'} {path}", "details": {"path": path}}
+
+
+def create_write_tool() -> dict:
+    return {
+        "name": "write",
+        "description": "Create or overwrite a file with the given content. Parent directories are created automatically.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute or workspace-relative file path"},
+                "content": {"type": "string", "description": "Full file contents to write"},
+            },
+            "required": ["path", "content"],
+        },
+        "execute": _write,
+    }
+
+
+# ---------------------------------------------------------------- edit
+def _normalize(text: str) -> tuple[str, str]:
+    eol = "\r\n" if "\r\n" in text else "\n"
+    return text.replace("\r\n", "\n"), eol
+
+
+def _parse_edits(args: dict) -> list[dict] | str:
+    if isinstance(args.get("edits"), list):
+        edits = []
+        for item in args["edits"]:
+            if not isinstance(item, dict) or not isinstance(item.get("oldText"), str) or not isinstance(item.get("newText"), str):
+                return "each edits[] item needs string oldText and newText"
+            edits.append({"oldText": item["oldText"], "newText": item["newText"]})
+        return edits
+    if isinstance(args.get("oldText"), str) and isinstance(args.get("newText"), str):
+        return [{"oldText": args["oldText"], "newText": args["newText"]}]
+    return "edit needs either { oldText, newText } or { edits: [{ oldText, newText }] }"
+
+
+def _edit(args: dict, ctx) -> dict:
+    edits = _parse_edits(args)
+    if isinstance(edits, str):
+        return _err(edits)
+    path = _resolve(ctx.cwd, str(args.get("path", "")))
+    if not os.path.exists(path):
+        return _err(f"File not found: {path}. Use write to create it.")
+
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        current, eol = _normalize(fh.read())
+
+    for edit in edits:
+        old = _normalize(edit["oldText"])[0]
+        new = _normalize(edit["newText"])[0]
+        if not old:
+            return _err("edit.oldText must not be empty.")
+        first = current.find(old)
+        if first < 0:
+            return _err(f"Could not find oldText in {path}. Re-read the file and match the exact text.")
+        if current.find(old, first + 1) >= 0:
+            return _err(f"oldText is not unique in {path}. Include more surrounding context.")
+        current = current[:first] + new + current[first + len(old) :]
+
+    if ctx.abort.is_set():
+        return _err("Aborted.")
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(current.replace("\n", eol))
+    plural = "" if len(edits) == 1 else "s"
+    return {"content": f"Edited {path} ({len(edits)} replacement{plural}).", "details": {"path": path}}
+
+
+def create_edit_tool() -> dict:
+    return {
+        "name": "edit",
+        "description": (
+            "Targeted in-place replacement inside an existing file. Each oldText must match the original file "
+            "exactly and uniquely; all edits in one call are applied against the original content, so they must "
+            "not overlap."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute or workspace-relative file path"},
+                "edits": {
+                    "type": "array",
+                    "description": "One or more exact replacements",
+                    "items": {
+                        "type": "object",
+                        "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}},
+                        "required": ["oldText", "newText"],
+                    },
+                },
+                "oldText": {"type": "string", "description": "Shorthand: single exact snippet to replace"},
+                "newText": {"type": "string", "description": "Shorthand: its replacement"},
+            },
+            "required": ["path"],
+        },
+        "execute": _edit,
+    }
+
+
+# ---------------------------------------------------------------- bash
+def _shell_command(command: str) -> list[str]:
+    """argv that runs `command` through a shell. Windows has no $SHELL and no /bin/sh."""
+    if os.name == "nt":
+        shell = os.environ.get("SHELL") or ""
+        # Git Bash / MSYS want -lc; WSL's bash would rewrite C:\ paths, so only honour an explicit path
+        if shell and "bash" in os.path.basename(shell).lower():
+            return [shell, "-lc", command]
+        # /d skips AutoRun registry scripts — without it a machine can inject commands into every call
+        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", command]
+    return [os.environ.get("SHELL") or "/bin/sh", "-lc", command]
+
+
+def _decode_output(raw: bytes) -> str:
+    """cmd.exe speaks the OEM codepage, most tools speak UTF-8; take whichever decodes."""
+    for encoding in ("utf-8", locale.getpreferredencoding(False)):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def _bash(args: dict, ctx) -> dict:
+    command = str(args.get("command", "")).strip()
+    if not command:
+        return _err("bash needs a non-empty command.")
+    if ctx.approve and not ctx.approve("bash", {"command": command, "cwd": args.get("cwd")}):
+        return _err(f"User declined to run: {command}")
+
+    cwd = args.get("cwd")
+    cwd = _resolve(ctx.cwd, str(cwd)) if cwd else ctx.cwd
+    timeout = max(1, int(args.get("timeout") or 120))
+    argv = _shell_command(command)
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=os.environ.copy(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except OSError as err:
+        return _err(f"Failed to start command: {err}")
+
+    note = ""
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        if ctx.abort.is_set():
+            proc.kill()
+            note = "\n[killed: aborted by user]"
+            break
+        if time.monotonic() > deadline:
+            proc.kill()
+            note = f"\n[killed after {timeout}s timeout]"
+            break
+        time.sleep(0.05)
+    out, _ = proc.communicate()
+
+    text = _decode_output(out)
+    if len(text.encode("utf-8")) > MAX_OUTPUT:
+        text = text.encode("utf-8")[:MAX_OUTPUT].decode("utf-8", "replace")
+        note += f"\n[output truncated at {MAX_OUTPUT // 1024}KB]"
+    code = proc.returncode
+    return {
+        "content": f"{text.rstrip()}{note}\n\nexit code: {'killed' if code is None else code}",
+        "isError": code != 0,
+        "details": {"exitCode": code, "cwd": cwd},
+    }
+
+
+def create_bash_tool() -> dict:
+    return {
+        "name": "bash",
+        "description": (
+            f"Execute a shell command and return combined stdout/stderr plus the exit code. Runs through the user's "
+            f"$SHELL on POSIX and cmd.exe on Windows, so keep commands to portable syntax (|, &&, >, cd). "
+            f"Output is truncated at {MAX_OUTPUT // 1024}KB. Not interactive — prefer non-interactive flags."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Shell command to run"},
+                "cwd": {"type": "string", "description": "Working directory, defaults to the workspace root"},
+                "timeout": {"type": "number", "description": "Seconds before the command is killed"},
+            },
+            "required": ["command"],
+        },
+        "execute": _bash,
+    }
+
+
+# ---------------------------------------------------------------- search
+# ponytail: a fixed ignore list, not real .gitignore parsing — swap in
+# `git ls-files -co --exclude-standard` if fidelity ever matters here.
+IGNORED_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env",
+    "dist", "build", "target", ".next", ".nuxt", ".cache", ".mypy_cache",
+    ".pytest_cache", ".ruff_cache", ".idea", ".gradle", "Pods", "DerivedData",
+}
+MAX_SEARCH_BYTES = 2 * 1024 * 1024
+MAX_GREP_HITS = 100
+MAX_FIND_HITS = 1000
+MAX_LS_ENTRIES = 500
+MAX_HIT_CHARS = 500
+
+
+def _walk_files(root: str, limit: int = 50000):
+    """Every regular file under root, minus the usual noise directories."""
+    if os.path.isfile(root):
+        yield root
+        return
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        for name in sorted(filenames):
+            yield os.path.join(dirpath, name)
+            seen += 1
+            if seen >= limit:
+                return
+
+
+def _matches_glob(rel: str, name: str, pattern: str) -> bool:
+    """`*.py` matches basenames; anything with a slash matches the whole relative path."""
+    if "/" not in pattern:
+        return fnmatch.fnmatch(name, pattern)
+    # fnmatch's `*` already crosses `/`, so `src/**/*.ts` and `src/*/*.ts` behave alike;
+    # also try the pattern without `**/` so one level of nesting is not required.
+    return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, pattern.replace("**/", ""))
+
+
+def _read_text(path: str) -> str | None:
+    """File contents, or None for binaries and oversized files."""
+    try:
+        if os.path.getsize(path) > MAX_SEARCH_BYTES:
+            return None
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    return None if "\x00" in text else text
+
+
+def _grep(args: dict, ctx) -> dict:
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        return _err("grep needs a non-empty `pattern`.")
+    flags = re.IGNORECASE if args.get("ignoreCase") else 0
+    try:
+        rx = re.compile(re.escape(pattern) if args.get("literal") else pattern, flags)
+    except re.error as err:
+        return _err(f"Invalid regex {pattern!r}: {err}. Set literal=true to search it as text.")
+
+    root = _resolve(ctx.cwd, str(args.get("path") or "."))
+    if not os.path.exists(root):
+        return _err(f"No such path: {root}")
+    include = str(args.get("glob") or "").strip()
+    context = max(0, int(args.get("context") or 0))
+    limit = max(1, min(int(args.get("limit") or MAX_GREP_HITS), MAX_GREP_HITS))
+
+    base = root if os.path.isdir(root) else os.path.dirname(root)
+    blocks: list[str] = []
+    files_hit = 0
+    truncated = False
+    for path in _walk_files(root):
+        if len(blocks) >= limit:
+            truncated = True
+            break
+        if ctx.abort.is_set():
+            return _err("Aborted.")
+        rel = os.path.relpath(path, base)
+        if include and not _matches_glob(rel, os.path.basename(path), include):
+            continue
+        text = _read_text(path)
+        if text is None:
+            continue
+        lines = text.split("\n")
+        shown: list[str] = []
+        for no, line in enumerate(lines, 1):
+            if not rx.search(line):
+                continue
+            if len(blocks) + len(shown) >= limit:  # one match too many: say so, do not hide it
+                truncated = True
+                break
+            if context:
+                lo, hi = max(1, no - context), min(len(lines), no + context)
+                shown.append("\n".join(
+                    f"{rel}:{i}:{'|' if i != no else ':'} {lines[i - 1][:MAX_HIT_CHARS]}" for i in range(lo, hi + 1)
+                ))
+            else:
+                shown.append(f"{rel}:{no}: {line[:MAX_HIT_CHARS]}")
+        if shown:
+            files_hit += 1
+            blocks.extend(shown)
+
+    if not blocks:
+        return {"content": f"No matches for {pattern!r} under {root}.", "details": {"matches": 0, "files": 0}}
+    header = f"{len(blocks)} match{'es' if len(blocks) != 1 else ''} in {files_hit} file{'s' if files_hit != 1 else ''}"
+    if truncated:
+        header += f" (capped at {limit} — narrow the pattern, path or glob)"
+    return {"content": header + "\n\n" + "\n".join(blocks), "details": {"matches": len(blocks), "files": files_hit}}
+
+
+def create_grep_tool() -> dict:
+    return {
+        "name": "grep",
+        "description": (
+            f"Search file contents for a pattern and return matching lines as path:line: text. Searches recursively, "
+            f"skips .git / node_modules / build output, binaries and files over {MAX_SEARCH_BYTES // (1024 * 1024)}MB. "
+            f"Capped at {MAX_GREP_HITS} matches. Prefer this over reading files one by one when you are hunting for a symbol."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Search pattern (regex or literal string)"},
+                "path": {"type": "string", "description": "Directory or file to search (default: current directory)"},
+                "glob": {"type": "string", "description": "Filter files by glob pattern, e.g. '*.py' or 'src/**/*.ts'"},
+                "ignoreCase": {"type": "boolean", "description": "Case-insensitive search (default: false)"},
+                "literal": {"type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)"},
+                "context": {"type": "number", "description": "Number of lines to show before and after each match (default: 0)"},
+                "limit": {"type": "number", "description": f"Maximum number of matches to return (default: {MAX_GREP_HITS})"},
+            },
+            "required": ["pattern"],
+        },
+        "execute": _grep,
+    }
+
+
+def _find(args: dict, ctx) -> dict:
+    pattern = str(args.get("pattern") or "").strip()
+    if not pattern:
+        return _err("find needs a non-empty `pattern`, e.g. '*.py'.")
+    root = _resolve(ctx.cwd, str(args.get("path") or "."))
+    if not os.path.isdir(root):
+        return _err(f"Not a directory: {root}")
+    limit = max(1, min(int(args.get("limit") or MAX_FIND_HITS), MAX_FIND_HITS))
+
+    hits: list[str] = []
+    for path in _walk_files(root):
+        if ctx.abort.is_set():
+            return _err("Aborted.")
+        rel = os.path.relpath(path, root)
+        if _matches_glob(rel, os.path.basename(path), pattern):
+            hits.append(rel)
+            if len(hits) >= limit:
+                break
+
+    if not hits:
+        return {"content": f"No files matching {pattern!r} under {root}.", "details": {"files": 0}}
+    header = f"{len(hits)} file{'s' if len(hits) != 1 else ''}"
+    if len(hits) >= limit:
+        header += f" (capped at {limit})"
+    return {"content": header + "\n" + "\n".join(hits), "details": {"files": len(hits)}}
+
+
+def create_find_tool() -> dict:
+    return {
+        "name": "find",
+        "description": (
+            f"Find files by glob pattern and return paths relative to the search directory. Skips .git, node_modules "
+            f"and build output. Capped at {MAX_FIND_HITS} results."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Glob pattern, e.g. '*.py', '**/*.json' or 'src/**/*.spec.ts'"},
+                "path": {"type": "string", "description": "Directory to search in (default: current directory)"},
+                "limit": {"type": "number", "description": f"Maximum number of results (default: {MAX_FIND_HITS})"},
+            },
+            "required": ["pattern"],
+        },
+        "execute": _find,
+    }
+
+
+def _ls(args: dict, ctx) -> dict:
+    path = _resolve(ctx.cwd, str(args.get("path") or "."))
+    if not os.path.exists(path):
+        return _err(f"No such path: {path}")
+    if not os.path.isdir(path):
+        return _err(f"{path} is a file, not a directory. Use read.")
+    limit = max(1, min(int(args.get("limit") or MAX_LS_ENTRIES), MAX_LS_ENTRIES))
+    try:
+        with os.scandir(path) as scan:
+            entries = sorted(scan, key=lambda e: (not e.is_dir(), e.name.lower()))
+    except OSError as err:
+        return _err(f"Cannot list {path}: {err}")
+
+    lines: list[str] = []
+    for entry in entries[:limit]:
+        if entry.is_dir():
+            lines.append(f"{entry.name}/")
+            continue
+        try:
+            lines.append(f"{entry.name}  {entry.stat().st_size}")
+        except OSError:
+            lines.append(entry.name)
+
+    if not lines:
+        return {"content": f"{path} is empty.", "details": {"entries": 0}}
+    header = f"{path}: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}"
+    if len(entries) > limit:
+        header += f" (showing {limit})"
+    return {"content": header + "\n" + "\n".join(lines), "details": {"entries": len(entries)}}
+
+
+def create_ls_tool() -> dict:
+    return {
+        "name": "ls",
+        "description": (
+            f"List a directory: entries sorted alphabetically, directories with a trailing '/', files with a size in "
+            f"bytes. Includes dotfiles. Capped at {MAX_LS_ENTRIES} entries."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory to list (default: current directory)"},
+                "limit": {"type": "number", "description": f"Maximum number of entries to return (default: {MAX_LS_ENTRIES})"},
+            },
+        },
+        "execute": _ls,
+    }
+
+
+TOOL_NAMES = ("read", "write", "edit", "bash", "grep", "find", "ls")
+
+_FACTORIES = {
+    "read": create_read_tool,
+    "write": create_write_tool,
+    "edit": create_edit_tool,
+    "bash": create_bash_tool,
+    "grep": create_grep_tool,
+    "find": create_find_tool,
+    "ls": create_ls_tool,
+}
+
+
+def default_tools() -> list[dict]:
+    """All four, in the order they are offered to the model."""
+    return [factory() for factory in _FACTORIES.values()]
+
+
+def build_tools(names) -> list[dict]:
+    """Only the named tools, in `TOOL_NAMES` order; unknown names are ignored."""
+    enabled = set(names or ())
+    return [factory() for name, factory in _FACTORIES.items() if name in enabled]

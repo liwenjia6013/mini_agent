@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mini agent</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23245bce'/><text x='16' y='23' font-family='monospace' font-size='20' font-weight='bold' fill='white' text-anchor='middle'>m</text></svg>">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side" id="side">
+    <div class="brand">
+      <span class="mark">m</span>
+      <span class="brand-name">mini agent</span>
+      <button class="icon" id="newBtn" title="New chat">+</button>
+    </div>
+    <div class="sessions" id="sessions"></div>
+    <div class="side-foot">
+      <div class="foot-label">workspace</div>
+      <div class="foot-path" id="cwdSide">—</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon only-narrow" id="menuBtn" title="Sessions">☰</button>
+      <div class="title" id="title">New chat</div>
+      <div class="spacer"></div>
+      <span class="model" id="model">—</span>
+      <span class="keywarn" id="keyWarn" hidden title="No API key saved — open Settings">no key</span>
+      <button class="icon" id="settingsBtn" title="Settings (⌘,)">⚙</button>
+      <button class="icon" id="themeBtn" title="Toggle theme">◐</button>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="chat" id="chat"></div>
+      <div class="empty" id="empty">
+        <div class="empty-title">mini_agent</div>
+        <p class="empty-sub">read · write · edit · bash · grep · find · ls — in <code id="emptyCwd">.</code></p>
+        <div class="samples" id="samples"></div>
+      </div>
+    </div>
+
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="input" rows="1" placeholder="Message…" autofocus></textarea>
+        <button class="send" id="sendBtn" title="Send (⏎)">↑</button>
+      </div>
+      <div class="statusbar">
+        <span id="status">ready</span>
+        <span class="dot">·</span>
+        <span id="cwd">—</span>
+      </div>
+    </div>
+  </main>
+</div>
+<div class="drawer" id="drawer" hidden>
+  <div class="drawer-mask" data-close></div>
+  <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <header class="drawer-head">
+      <span id="drawerTitle">Settings</span>
+      <button class="icon" data-close title="Close (esc)">✕</button>
+    </header>
+
+    <div class="drawer-body">
+      <section class="sec">
+        <h3>Model</h3>
+        <label class="field">
+          <span>Base URL <em>OpenAI-compatible, /v1 ends here</em></span>
+          <input id="setBaseUrl" type="text" spellcheck="false" placeholder="https://api.openai.com/v1">
+        </label>
+        <div class="field">
+          <span>API key <em id="keyState">not set</em></span>
+          <div class="inline">
+            <input id="setApiKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-…">
+            <button class="btn" id="clearKey" type="button" title="Remove the saved key">Clear</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>Model</span>
+          <input id="setModel" type="text" spellcheck="false" placeholder="gpt-4o-mini">
+        </label>
+        <div class="pair">
+          <label class="field">
+            <span>Temperature <em>blank = default</em></span>
+            <input id="setTemp" type="number" step="0.1" min="0" max="2" placeholder="default">
+          </label>
+          <label class="field">
+            <span>Max tokens <em>blank = default</em></span>
+            <input id="setMaxTokens" type="number" min="1" placeholder="default">
+          </label>
+        </div>
+      </section>
+
+      <section class="sec">
+        <h3>Agent</h3>
+        <label class="field narrow">
+          <span>Max turns <em>tool loops per prompt</em></span>
+          <input id="setMaxTurns" type="number" min="1" max="200">
+        </label>
+        <div class="field">
+          <span>Tools <em>offered to the model</em></span>
+          <div class="tools" id="setTools"></div>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="setAskShell">
+          <span>Ask before running a shell command</span>
+        </label>
+        <div class="field">
+          <span>System prompt <button class="linkish" id="resetPrompt" type="button">reset to default</button></span>
+          <textarea id="setSystemPrompt" rows="9" spellcheck="false"></textarea>
+        </div>
+      </section>
+
+      <section class="sec">
+        <h3>Appearance</h3>
+        <div class="field">
+          <span>Theme</span>
+          <div class="seg" id="setTheme">
+            <button type="button" data-theme-opt="system">System</button>
+            <button type="button" data-theme-opt="light">Light</button>
+            <button type="button" data-theme-opt="dark">Dark</button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <footer class="drawer-foot">
+      <div class="drawer-note" id="setNote"></div>
+      <div class="foot-actions">
+        <button class="btn" id="testBtn" type="button">Test connection</button>
+        <button class="btn primary" id="saveBtn" type="button">Save</button>
+      </div>
+    </footer>
+  </aside>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

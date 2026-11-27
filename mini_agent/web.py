@@ -1,0 +1,765 @@
+"""Web UI for mini_agent — stdlib `http.server` + SSE, no dependencies.
+
+    python -m mini_agent.web --port 8765 --cwd ~/Projects/some-repo
+    # open http://127.0.0.1:8765
+
+The browser never talks to the model. It POSTs a prompt, the server runs the same
+`Agent.run` the CLI uses, and every agent event comes back as an SSE frame, so the
+page shows streaming text, thinking, and tool calls as they happen.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from .core import DEFAULT_SYSTEM_PROMPT, Agent
+from .llm import stream_chat
+from .tools import TOOL_NAMES, build_tools
+from .__main__ import _model_config
+
+__all__ = ["Session", "serve", "main"]
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+STATIC = {"/": "index.html", "/index.html": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+}
+APPROVAL_TIMEOUT = 600
+SETTINGS_PATH = os.path.expanduser("~/.mini_agent/settings.json")
+SESSIONS_DIR = os.path.join(os.path.dirname(SETTINGS_PATH), "sessions")
+DEFAULT_MAX_TURNS = 40
+HEARTBEAT_SECONDS = 15
+
+_sessions: dict[str, "Session"] = {}
+_sessions_lock = threading.Lock()
+_workspace = os.getcwd()
+
+
+# ------------------------------------------------------------------- settings
+def _defaults() -> dict:
+    """Env vars seed the settings file; after that the file is the source of truth."""
+    env = _model_config()
+    return {
+        "base_url": env["base_url"],
+        "api_key": env["api_key"],
+        "model": env["model"],
+        "temperature": env.get("temperature"),
+        "max_tokens": env.get("max_tokens"),
+        "max_turns": DEFAULT_MAX_TURNS,
+        "system_prompt": DEFAULT_SYSTEM_PROMPT,
+        "ask_shell": True,
+        "tools": list(TOOL_NAMES),
+    }
+
+
+def _settings() -> dict:
+    config = _defaults()
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            saved = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return config
+    if isinstance(saved, dict):
+        config.update({k: v for k, v in saved.items() if k in config})
+    return config
+
+
+def _save_settings(changes: dict) -> dict:
+    config = _settings()
+    config.update(changes)
+    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+    tmp = SETTINGS_PATH + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the API key
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(config, fh, indent=2, ensure_ascii=False)
+    os.replace(tmp, SETTINGS_PATH)
+    return config
+
+
+def _model_from(config: dict) -> dict:
+    return {k: config.get(k) for k in ("base_url", "api_key", "model", "temperature", "max_tokens")}
+
+
+def _settings_payload() -> dict:
+    """What the page may see: the key itself never leaves the server."""
+    config = _settings()
+    key = config.get("api_key") or ""
+    return {
+        "base_url": config["base_url"],
+        "model": config["model"],
+        "temperature": config["temperature"],
+        "max_tokens": config["max_tokens"],
+        "max_turns": config["max_turns"],
+        "system_prompt": config["system_prompt"],
+        "ask_shell": bool(config["ask_shell"]),
+        "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
+        "toolNames": list(TOOL_NAMES),
+        "hasKey": bool(key),
+        "keyHint": f"••••{key[-4:]}" if key else "",
+        "defaultPrompt": DEFAULT_SYSTEM_PROMPT,
+        "settingsPath": SETTINGS_PATH,
+    }
+
+
+def _clean_changes(body: dict) -> dict:
+    """Validate what came off the wire; a bad number is a 400, not a stack trace mid-chat."""
+    changes: dict = {}
+    if "base_url" in body:
+        changes["base_url"] = str(body["base_url"] or "").strip() or _defaults()["base_url"]
+    if "api_key" in body:
+        changes["api_key"] = str(body["api_key"] or "").strip()
+    if body.get("clearKey"):
+        changes["api_key"] = ""
+    if "model" in body:
+        changes["model"] = str(body["model"] or "").strip() or _defaults()["model"]
+    if "temperature" in body:
+        raw = body["temperature"]
+        if raw in ("", None):
+            changes["temperature"] = None
+        else:
+            value = float(raw)
+            if not 0 <= value <= 2:
+                raise ValueError("temperature must be between 0 and 2")
+            changes["temperature"] = value
+    if "max_tokens" in body:
+        raw = body["max_tokens"]
+        if raw in ("", None):
+            changes["max_tokens"] = None
+        else:
+            value = int(raw)
+            if value < 1:
+                raise ValueError("max_tokens must be at least 1")
+            changes["max_tokens"] = value
+    if "max_turns" in body:
+        value = int(body["max_turns"])
+        if not 1 <= value <= 200:
+            raise ValueError("max_turns must be between 1 and 200")
+        changes["max_turns"] = value
+    if "system_prompt" in body:
+        changes["system_prompt"] = str(body["system_prompt"] or "").strip() or DEFAULT_SYSTEM_PROMPT
+    if "ask_shell" in body:
+        changes["ask_shell"] = bool(body["ask_shell"])
+    if "tools" in body:
+        raw = body["tools"]
+        if not isinstance(raw, list):
+            raise ValueError("tools must be a list of tool names")
+        unknown = [name for name in raw if name not in TOOL_NAMES]
+        if unknown:
+            raise ValueError(f"unknown tool: {unknown[0]}")
+        changes["tools"] = [name for name in TOOL_NAMES if name in raw]
+    return changes
+
+
+def _apply_settings() -> None:
+    """Push saved settings into every live session, so a change does not need a new chat."""
+    config = _settings()
+    with _sessions_lock:
+        sessions = list(_sessions.values())
+    for session in sessions:
+        session.agent.model = _model_from(config)
+        session.agent.max_turns = int(config["max_turns"])
+        session.agent.system_prompt = config["system_prompt"]
+        session.agent.use_tools(build_tools(config["tools"]))
+        if session.agent.messages:
+            session.agent.messages[0]["content"] = config["system_prompt"]
+
+
+def _test_settings() -> dict:
+    """One real round trip — the only honest way to answer 'does this key work?'."""
+    config = _settings()
+    if not config.get("api_key"):
+        return {"ok": False, "error": "No API key saved yet."}
+    model = _model_from(config)
+    model["max_tokens"] = 32
+    model["timeout"] = 30
+    try:
+        for event in stream_chat(model, [{"role": "user", "content": "Reply with the single word: pong"}], None, threading.Event()):
+            if event["type"] == "text":
+                return {"ok": True, "model": config["model"], "reply": event["text"][:200]}
+    except Exception as err:  # noqa: BLE001 - the point is to show the reason
+        return {"ok": False, "error": str(err)[:600]}
+    return {"ok": True, "model": config["model"], "reply": ""}
+
+
+
+class _Approval:
+    def __init__(self, rid: str, command: str) -> None:
+        self.rid = rid
+        self.command = command
+        self.done = threading.Event()
+        self.allow = False
+
+
+# --------------------------------------------------------------- transcripts
+def _session_path(sid: str) -> str:
+    return os.path.join(SESSIONS_DIR, f"{sid}.jsonl")
+
+
+def _write_line(sid: str, record: dict) -> None:
+    """Append one JSON line, 0600: a transcript holds whatever the agent read."""
+    os.makedirs(SESSIONS_DIR, exist_ok=True)
+    fd = os.open(_session_path(sid), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class Session:
+    """One conversation: an Agent, its event log, and the jsonl that outlives the process.
+
+    The jsonl is append-only and mixes three record shapes:
+      _session   title / cwd / created — the last one wins
+      _messages  the model context — the last one wins, written when a run ends
+      anything else: an agent event, replayed to the page in order
+    """
+
+    def __init__(self, model: dict | None = None, cwd: str = ".", approve_shell: bool | None = None) -> None:
+        config = _settings()
+        self.id = uuid.uuid4().hex[:12]
+        self.title = ""
+        self.cwd = cwd
+        self.created = time.time()
+        self.events: list[dict] = []
+        self.approval: _Approval | None = None
+        self.approve_shell = bool(config["ask_shell"]) if approve_shell is None else approve_shell
+        self._run_slot = threading.Lock()  # non-blocking acquire = "am I busy?"
+        self._running = threading.Event()
+        self.deleted = False
+        self.agent = Agent(
+            model=model or _model_from(config),
+            cwd=cwd,
+            approve=self._approve,
+            max_turns=int(config["max_turns"]),
+            system_prompt=config["system_prompt"],
+            tools=build_tools(config["tools"]),
+        )
+
+    # ------------------------------------------------------------------ state
+    def info(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title or "New chat",
+            "created": self.created,
+            "cwd": self.cwd,
+            "messages": sum(1 for m in self.agent.history() if m["role"] == "user"),
+            "running": self.is_running(),
+        }
+
+    def is_running(self) -> bool:
+        return self._running.is_set()
+
+    def _append(self, record: dict) -> None:
+        """Every disk write goes through here, so a deleted session cannot be recreated."""
+        if not self.deleted:
+            _write_line(self.id, record)
+
+    def set_title(self, text: str) -> None:
+        self.title = text
+        self._append({"type": "_session", "title": text, "cwd": self.cwd, "created": self.created})
+
+    def record(self, event: dict) -> None:
+        """Append to the replay log and to disk in one move, so both stay in step."""
+        self.events.append(event)
+        self._append(event)
+
+    def snapshot(self) -> None:
+        """Persist the model context; without it a resumed chat loses every tool result."""
+        self._append({"type": "_messages", "messages": self.agent.history()})
+
+    # -------------------------------------------------------------- lifecycle
+    def start(self, prompt: str) -> bool:
+        """Kick a turn off in the background. Returns False when one is already running.
+
+        The run is deliberately not tied to an HTTP connection: closing the tab mid-turn
+        must not kill it, and the page can re-attach to /api/events later.
+        """
+        if not self._run_slot.acquire(blocking=False):
+            return False
+        self._running.set()
+        # recorded here, not in the worker: the page subscribes after the POST returns and
+        # must find the prompt already in the log
+        self.record({"type": "user", "text": prompt})
+
+        def work() -> None:
+            try:
+                for event in self.agent.run(prompt):
+                    self.record(event)
+            except Exception as err:  # noqa: BLE001 - surfaced in the stream
+                self.record({"type": "error", "message": str(err)})
+            finally:
+                self.snapshot()
+                self._running.clear()
+                self._run_slot.release()
+
+        try:
+            threading.Thread(target=work, daemon=True).start()
+        except RuntimeError:
+            self._running.clear()
+            self._run_slot.release()
+            raise
+        return True
+
+    def load_events(self, records: list[dict], messages: list[dict] | None) -> None:
+        self.events = records
+        if messages:
+            # Keep the system prompt from current settings and replay only the conversation.
+            # The snapshot carries whatever prompt was active when it was written; restoring it
+            # verbatim would make an edit in Settings silently miss every resumed chat, and the
+            # tool list next to it does follow settings — that asymmetry is the bug.
+            system = self.agent.messages[:1] or []
+            self.agent.messages = system + [m for m in messages if m.get("role") != "system"]
+
+    @classmethod
+    def load(cls, sid: str) -> "Session | None":
+        try:
+            with open(_session_path(sid), encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            return None
+        meta: dict = {}
+        messages: list[dict] | None = None
+        records: list[dict] = []
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # a half-written last line: skip it, keep the rest
+            kind = rec.get("type")
+            if kind == "_session":
+                meta.update({k: rec[k] for k in ("title", "cwd", "created") if k in rec})
+            elif kind == "_messages":
+                messages = rec.get("messages") or None
+            else:
+                records.append(rec)
+        session = cls(cwd=str(meta.get("cwd") or _workspace))
+        session.id = sid
+        session.title = str(meta.get("title") or "")
+        session.created = float(meta.get("created") or session.created)
+        session.load_events(records, messages)
+        return session
+
+    def deny_pending(self) -> None:
+        if self.approval and not self.approval.done.is_set():
+            self.approval.allow = False
+            self.approval.done.set()
+
+    def _approve(self, name: str, args: dict) -> bool:
+        """Block the tool thread until the page answers, so bash is never a leap of faith."""
+        if not self.approve_shell:
+            return True
+        request = _Approval(uuid.uuid4().hex[:8], str(args.get("command", "")))
+        self.approval = request
+        try:
+            request.done.wait(timeout=APPROVAL_TIMEOUT)
+        finally:
+            self.approval = None
+        return request.allow
+
+
+# Metadata for transcripts that are on disk but not loaded into memory yet. Filled once at
+# startup: only this process creates session files, so a later rescans would find nothing new.
+_disk_meta: dict[str, dict] = {}
+
+TAIL_WINDOW = 256 * 1024  # bytes read from the end of a transcript when indexing it
+EVENT_TAIL = 800  # events returned on open: a long chat renders its recent history only
+
+
+def _scan_one(path: str, sid: str) -> dict:
+    """Index one transcript by reading only its ends.
+
+    A run of 1200 turns is ~4MB and 31k lines, but the sidebar needs four fields: title,
+    cwd and created sit in the first `_session` record, and the message count is the user
+    roles in the last `_messages` record — the same thing `Session.info()` would report.
+    Reading the middle costs seconds across a few hundred chats and buys nothing.
+    """
+    meta = {"id": sid, "title": "", "cwd": _workspace, "created": 0.0, "messages": 0, "running": False}
+    with open(path, "rb") as fh:
+        try:
+            head = json.loads(fh.readline())
+            if head.get("type") == "_session":
+                meta["title"] = head.get("title") or ""
+                meta["cwd"] = head.get("cwd") or meta["cwd"]
+                meta["created"] = float(head.get("created") or 0.0)
+        except (json.JSONDecodeError, ValueError):
+            return meta  # empty or truncated-on-first-line: a placeholder still lists fine
+
+        size = fh.seek(0, os.SEEK_END)
+        fh.seek(max(0, size - TAIL_WINDOW))
+        tail = fh.read()
+
+    # Walk the tail backwards for the two records that matter. Matching their type by bytes
+    # first keeps json.loads off the thousands of unrelated event lines in the window — our
+    # own writer always emits `{"type": "..."` with a space, so the prefix is a safe filter.
+    found_messages = False
+    found_title = False
+    for raw in reversed(tail.split(b"\n")):
+        if not raw.strip():
+            continue
+        if not found_messages and b'"type": "_messages"' in raw:
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue  # the window cut this line in half
+            meta["messages"] = sum(1 for m in rec.get("messages") or [] if m.get("role") == "user")
+            found_messages = True
+        elif not found_title and b'"type": "_session"' in raw:
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("title"):
+                meta["title"] = rec["title"]  # first one found walking back = newest
+                found_title = True
+        if found_messages and found_title:
+            break
+    return meta
+
+
+def _scan_sessions() -> None:
+    _disk_meta.clear()
+    try:
+        names = os.listdir(SESSIONS_DIR)
+    except OSError:
+        return
+    for name in sorted(names):
+        if not name.endswith(".jsonl"):
+            continue
+        sid = name[: -len(".jsonl")]
+        try:
+            meta = _scan_one(os.path.join(SESSIONS_DIR, name), sid)
+        except OSError:
+            continue
+        meta["title"] = meta["title"] or "New chat"
+        _disk_meta[sid] = meta
+
+
+def _get_session(sid: str | None) -> Session | None:
+    """Live sessions first, then the transcript on disk (loaded on first touch)."""
+    sid = sid or ""
+    if not sid:
+        return None
+    with _sessions_lock:
+        if sid in _sessions:
+            return _sessions[sid]
+    if not os.path.exists(_session_path(sid)):
+        return None
+    with _sessions_lock:
+        if sid in _sessions:
+            return _sessions[sid]
+        session = Session.load(sid)
+        if session:
+            _sessions[sid] = session
+        return session
+
+
+def _new_session(cwd: str, model: dict | None = None) -> Session:
+    session = Session(model, cwd)
+    with _sessions_lock:
+        _sessions[session.id] = session
+    return session
+
+
+def _delete_session(sid: str) -> bool:
+    with _sessions_lock:
+        session = _sessions.pop(sid, None)
+    if session:
+        # a running thread would keep writing events for a chat nobody can see, and its next
+        # append would recreate the file we are about to remove
+        session.deleted = True
+        session.agent.abort()
+        session.deny_pending()
+        # let the worker's in-flight append finish before the file goes, or it lands afterwards
+        if session.is_running() and session._run_slot.acquire(timeout=5):
+            session._run_slot.release()
+    _disk_meta.pop(sid, None)
+    try:
+        os.remove(_session_path(sid))
+    except OSError:
+        return False
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "mini-agent-web/0.1"
+
+    # ---------------------------------------------------------------- plumbing
+    def _json(self, obj, status: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _file(self, name: str) -> None:
+        path = os.path.join(WEB_DIR, name)
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return self._json({"error": f"missing asset {name}"}, 500)
+        self.send_response(200)
+        self.send_header("Content-Type", CONTENT_TYPES[os.path.splitext(name)[1]])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            return {}
+        return payload if isinstance(payload, dict) else {}
+
+    def log_message(self, fmt, *args):  # keep the terminal readable
+        if "/api/" in (args[0] if args else ""):
+            return
+        super().log_message(fmt, *args)
+
+    # -------------------------------------------------------------------- GET
+    def do_GET(self):  # noqa: N802
+        url = urlparse(self.path)
+        if url.path in STATIC:
+            return self._file(STATIC[url.path])
+        query = parse_qs(url.query)
+
+        if url.path == "/api/state":
+            with _sessions_lock:
+                info = [s.info() for s in _sessions.values()]
+            live = {entry["id"] for entry in info}
+            info += [meta for sid, meta in _disk_meta.items() if sid not in live]
+            info.sort(key=lambda entry: entry["created"], reverse=True)
+            config = _settings()
+            return self._json(
+                {
+                    "sessions": info,
+                    "cwd": _workspace,
+                    "model": config["model"],
+                    "askShell": bool(config["ask_shell"]),
+                    "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
+                    "hasKey": bool(config.get("api_key")),
+                }
+            )
+
+        if url.path == "/api/settings":
+            return self._json(_settings_payload())
+
+        if url.path == "/api/session":
+            session = _get_session((query.get("id") or [""])[0])
+            if not session:
+                return self._json({"error": "no such session"}, 404)
+            # A long chat has tens of thousands of events; rendering all of them costs over a
+            # second in the browser for history nobody scrolls to. Send the tail, tell the page
+            # where it starts, and let it ask for everything (`tail=all`) on demand.
+            total = len(session.events)
+            want = (query.get("tail") or [""])[0]
+            if want == "all":
+                offset = 0
+            else:
+                try:
+                    limit = max(1, int(want))
+                except ValueError:
+                    limit = EVENT_TAIL
+                offset = max(0, total - limit)
+            return self._json({
+                "session": session.info(),
+                "events": session.events[offset:],
+                "offset": offset,
+                "total": total,
+            })
+
+        if url.path == "/api/events":
+            session = _get_session((query.get("session") or [""])[0])
+            if not session:
+                return self._json({"error": "no such session"}, 404)
+            return self._events(session, (query.get("since") or ["0"])[0])
+
+        if url.path == "/api/approval":
+            session = _get_session((query.get("session") or [""])[0])
+            request = session.approval if session else None
+            pending = {"rid": request.rid, "command": request.command} if request else None
+            return self._json({"approval": pending})
+
+        return self._json({"error": "not found"}, 404)
+
+    # ------------------------------------------------------------------- POST
+    def do_POST(self):  # noqa: N802
+        # ponytail: a custom header is the whole CSRF story — no other site can send
+        # it cross-origin without a preflight we never answer.
+        if self.headers.get("X-Mini-Agent") != "1":
+            return self._json({"error": "missing X-Mini-Agent header"}, 403)
+
+        url = urlparse(self.path)
+        body = self._body()
+
+        if url.path == "/api/sessions":
+            cwd = os.path.abspath(body.get("cwd") or _workspace)
+            session = _new_session(cwd)
+            return self._json({"session": session.info()}, 201)
+
+        if url.path == "/api/chat":
+            return self._chat(body)
+
+        if url.path == "/api/settings":
+            try:
+                changes = _clean_changes(body)
+            except (TypeError, ValueError) as err:
+                return self._json({"error": str(err) or "invalid settings"}, 400)
+            _save_settings(changes)
+            _apply_settings()
+            return self._json({"ok": True, "settings": _settings_payload()})
+
+        if url.path == "/api/settings/test":
+            return self._json(_test_settings())
+
+        session = _get_session(body.get("session"))
+        if not session:
+            return self._json({"error": "no such session"}, 404)
+
+        if url.path == "/api/session/delete":
+            sid = str(body.get("session") or "")
+            if not sid:
+                return self._json({"error": "which session?"}, 400)
+            return self._json({"ok": _delete_session(sid)})
+
+        if url.path == "/api/abort":
+            session.agent.abort()
+            session.deny_pending()
+            return self._json({"ok": True})
+
+        if url.path == "/api/approve":
+            request = session.approval
+            if request and request.rid == body.get("rid") and not request.done.is_set():
+                request.allow = bool(body.get("allow"))
+                request.done.set()
+                return self._json({"ok": True})
+            return self._json({"ok": False, "error": "stale approval"}, 409)
+
+        return self._json({"error": "not found"}, 404)
+
+    # ------------------------------------------------------------------- chat
+    def _chat(self, body: dict) -> None:
+        """Start a turn and return. The answer arrives on /api/events, not on this response."""
+        session = _get_session(body.get("session"))
+        if not session:
+            return self._json({"error": "no such session"}, 404)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return self._json({"error": "empty prompt"}, 400)
+        if session.is_running():
+            return self._json({"error": "agent is already running"}, 409)
+
+        session.approve_shell = bool(body.get("approveShell", True))
+        if not session.title:
+            session.set_title(prompt.splitlines()[0][:60])
+        if not session.start(prompt):
+            return self._json({"error": "agent is already running"}, 409)
+        return self._json({"ok": True, "session": session.info()}, 202)
+
+    # ----------------------------------------------------------------- events
+    def _events(self, session: Session, since: str) -> None:
+        """Live tail of the session's event log. `since` is the next index the caller wants.
+
+        Read-only, so it needs no CSRF header and EventSource can open it. Another origin
+        cannot read the response because we never send CORS headers.
+        """
+        try:
+            cursor = max(0, int(since))
+        except ValueError:
+            return self._json({"error": "since must be a number"}, 400)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        beat = time.monotonic()
+        try:
+            while True:
+                while cursor < len(session.events):
+                    self._sse({**session.events[cursor], "seq": cursor})
+                    cursor += 1
+                if not session.is_running() and cursor >= len(session.events):
+                    self._sse({"type": "stream_end", "seq": cursor})
+                    return
+                if time.monotonic() - beat >= HEARTBEAT_SECONDS:
+                    # a silent stream looks identical to a dead one; this tells them apart
+                    self._sse({"type": "heartbeat"})
+                    beat = time.monotonic()
+                # ponytail: 50ms poll per open tab; a Condition signalled by record() is the
+                # upgrade if this ever shows up in a profile
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError):
+            return  # the tab went away; the run keeps going and can be re-tailed
+
+    def _sse(self, event: dict) -> None:
+        self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
+        self.wfile.flush()
+
+
+def _open_initial_session() -> Session:
+    """Resume the newest chat for this workspace; a blank one only when there is none."""
+    newest = max(
+        (meta for meta in _disk_meta.values() if meta["cwd"] == _workspace),
+        key=lambda meta: meta["created"],
+        default=None,
+    )
+    resumed = _get_session(newest["id"]) if newest else None
+    return resumed or _new_session(_workspace)
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> ThreadingHTTPServer:
+    """Start the UI server; returns it so callers (and tests) can shut it down."""
+    global _workspace
+    _workspace = os.path.abspath(cwd or _workspace)
+    _scan_sessions()
+    _open_initial_session()
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def main(argv: list[str] | None = None) -> int:
+    import sys
+
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    def take(flag: str, default: str) -> str:
+        if flag in args:
+            i = args.index(flag)
+            value = args[i + 1]
+            del args[i : i + 2]
+            return value
+        return default
+
+    port = int(take("--port", "8765"))
+    host = take("--host", "127.0.0.1")
+    cwd = os.path.abspath(take("--cwd", os.getcwd()))
+
+    server = serve(host, port, cwd)
+    print(f"mini_agent web · {_model_config()['model']} · {cwd}\nhttp://{host}:{server.server_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
