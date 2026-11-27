@@ -4,6 +4,7 @@ execute tools -> append results -> repeat until the model stops asking for tools
 from __future__ import annotations
 
 import json
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -27,6 +28,22 @@ Method:
 4. Report what changed and how you verified it. If something failed, say so plainly instead of claiming success.
 
 Never invent file contents, command output, or results you did not actually observe."""
+
+
+def tolerate_console_encoding() -> None:
+    """Keep a redirected stdout from killing the run on Windows.
+
+    When stdout/stderr is not a console — `> log.txt`, a pipe, a service — Windows encodes with
+    the ANSI code page. Every non-ASCII character then raises UnicodeEncodeError: the CLI's own
+    `→`/`←`, and any Chinese the model or a file happens to contain. Replacing is the honest
+    outcome; the unencodable glyph is lost, the run is not.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):  # a detached or already-closed stream: nothing to do
+                pass
 
 
 # ponytail: a character budget, not a token count — a real tokenizer is a dependency, and this

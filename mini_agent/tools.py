@@ -315,6 +315,9 @@ def _walk_files(root: str, limit: int = 50000):
 
 def _matches_glob(rel: str, name: str, pattern: str) -> bool:
     """`*.py` matches basenames; anything with a slash matches the whole relative path."""
+    # ntpath.relpath returns `src\deep\c.ts`, so a pattern with `/` in it could never match a
+    # path on Windows — every `find`/`grep` with a path in its glob silently returned nothing.
+    rel = rel.replace("\\", "/")
     if "/" not in pattern:
         return fnmatch.fnmatch(name, pattern)
     # fnmatch's `*` already crosses `/`, so `src/**/*.ts` and `src/*/*.ts` behave alike;

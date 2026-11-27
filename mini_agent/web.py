@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .core import DEFAULT_SYSTEM_PROMPT, Agent
+from .core import DEFAULT_SYSTEM_PROMPT, Agent, tolerate_console_encoding
 from .llm import stream_chat
 from .tools import TOOL_NAMES, build_tools
 from .__main__ import _model_config
@@ -198,7 +202,18 @@ class _Approval:
 
 
 # --------------------------------------------------------------- transcripts
+def _valid_sid(sid: str) -> bool:
+    """A session id becomes a filename, so it must be a plain name and nothing else.
+
+    Unchecked, `?session=../../x` loads and `/api/session/delete` removes transcripts outside
+    the sessions directory — on Windows `\` and `:` (drive/stream) matter too.
+    """
+    return bool(sid) and sid not in (".", "..") and not any(c in sid for c in ("/", "\\", "\x00", ":"))
+
+
 def _session_path(sid: str) -> str:
+    if not _valid_sid(sid):
+        raise ValueError(f"bad session id: {sid!r}")
     return os.path.join(SESSIONS_DIR, f"{sid}.jsonl")
 
 
@@ -320,7 +335,7 @@ class Session:
         try:
             with open(_session_path(sid), encoding="utf-8") as fh:
                 lines = fh.readlines()
-        except OSError:
+        except (OSError, ValueError):
             return None
         meta: dict = {}
         messages: list[dict] | None = None
@@ -442,7 +457,7 @@ def _scan_sessions() -> None:
 def _get_session(sid: str | None) -> Session | None:
     """Live sessions first, then the transcript on disk (loaded on first touch)."""
     sid = sid or ""
-    if not sid:
+    if not _valid_sid(sid):
         return None
     with _sessions_lock:
         if sid in _sessions:
@@ -466,6 +481,8 @@ def _new_session(cwd: str, model: dict | None = None) -> Session:
 
 
 def _delete_session(sid: str) -> bool:
+    if not _valid_sid(sid):
+        return False
     with _sessions_lock:
         session = _sessions.pop(sid, None)
     if session:
@@ -535,22 +552,7 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
 
         if url.path == "/api/state":
-            with _sessions_lock:
-                info = [s.info() for s in _sessions.values()]
-            live = {entry["id"] for entry in info}
-            info += [meta for sid, meta in _disk_meta.items() if sid not in live]
-            info.sort(key=lambda entry: entry["created"], reverse=True)
-            config = _settings()
-            return self._json(
-                {
-                    "sessions": info,
-                    "cwd": _workspace,
-                    "model": config["model"],
-                    "askShell": bool(config["ask_shell"]),
-                    "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
-                    "hasKey": bool(config.get("api_key")),
-                }
-            )
+            return self._json(_state_payload())
 
         if url.path == "/api/settings":
             return self._json(_settings_payload())
@@ -607,6 +609,26 @@ class Handler(BaseHTTPRequestHandler):
             cwd = os.path.abspath(body.get("cwd") or _workspace)
             session = _new_session(cwd)
             return self._json({"session": session.info()}, 201)
+
+        if url.path == "/api/workspace/pick":
+            if not _pick_lock.acquire(blocking=False):
+                return self._json({"error": "a folder chooser is already open"}, 409)
+            try:
+                path = _pick_folder()
+            except RuntimeError as err:
+                return self._json({"error": str(err)}, 501)
+            finally:
+                _pick_lock.release()
+            # Cancel is a normal answer, not an error: the page just leaves the box alone
+            return self._json({"path": path} if path else {"cancelled": True})
+
+        if url.path == "/api/workspace":
+            try:
+                _load_workspace(body.get("path") or "")
+            except (ValueError, OSError) as err:
+                return self._json({"error": str(err)}, 400)
+            _open_initial_session()  # land in that workspace's newest chat, or a blank one
+            return self._json(_state_payload())
 
         if url.path == "/api/chat":
             return self._chat(body)
@@ -714,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
 def _open_initial_session() -> Session:
     """Resume the newest chat for this workspace; a blank one only when there is none."""
     newest = max(
-        (meta for meta in _disk_meta.values() if meta["cwd"] == _workspace),
+        (meta for meta in _disk_meta.values() if _same_dir(meta["cwd"], _workspace)),
         key=lambda meta: meta["created"],
         default=None,
     )
@@ -722,10 +744,139 @@ def _open_initial_session() -> Session:
     return resumed or _new_session(_workspace)
 
 
+_pick_lock = threading.Lock()
+
+
+def _pick_folder() -> str:
+    """Open the OS folder chooser. Returns "" when the user cancels.
+
+    A browser cannot do this: `webkitdirectory` hands the page file handles with relative paths,
+    never an absolute one, so the chooser has to run where the filesystem is — the server.
+
+    Only reachable from the loopback page and behind the X-Mini-Agent header, so a cross-origin
+    form cannot pop dialogs on the user's desktop.
+    """
+    if sys.platform == "darwin":
+        proc = subprocess.run(
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a workspace")'],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            # -128 is the user pressing Cancel; it is not a failure worth reporting
+            if "-128" in proc.stderr or "User canceled" in proc.stderr:
+                return ""
+            raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
+        return proc.stdout.strip()
+
+    if os.name == "nt":
+        # The path goes to a UTF-8 file rather than stdout: a redirected stdout is encoded with
+        # the console code page, so a folder named 桌面 arrived as mojibake. -Sta because
+        # FolderBrowserDialog is a COM dialog and PowerShell 5.1 hosts it more reliably in STA.
+        handle, out_path = tempfile.mkstemp(prefix="mini-agent-cwd-", suffix=".txt")
+        os.close(handle)
+        try:
+            script = (
+                "Add-Type -AssemblyName System.Windows.Forms;"
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+                "$d.Description = 'Choose a workspace';"
+                "$d.ShowNewFolderButton = $true;"
+                "if ($d.ShowDialog() -eq 'OK') {"
+                f" [IO.File]::WriteAllText('{out_path}', $d.SelectedPath, [Text.Encoding]::UTF8) }}"
+            )
+            proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-Command", script],
+                                  capture_output=True, text=True, errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
+            try:  # an empty file means Cancel, exactly like the macOS -128 case
+                with open(out_path, encoding="utf-8") as fh:
+                    return fh.read().strip()
+            except OSError:
+                return ""
+        finally:
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+
+    # ponytail: GTK/Qt desktops only — no chooser on a bare server, which is where nobody is
+    # clicking anyway; the text box stays as the fallback
+    for argv in (["zenity", "--file-selection", "--directory", "--title=Choose a workspace"],
+                 ["kdialog", "--getexistingdirectory", os.path.expanduser("~")]):
+        if shutil.which(argv[0]):
+            proc = subprocess.run(argv, capture_output=True, text=True)
+            if proc.returncode != 0:  # zenity exits 1 on Cancel
+                return ""
+            return proc.stdout.strip()
+    raise RuntimeError("no folder chooser on this platform — type the path instead")
+
+
+def _load_workspace(path: str) -> str:
+    """Switch the workspace. Returns the resolved path, raises ValueError on a bad one.
+
+    Tools already accept absolute paths, so allowing an arbitrary directory here widens
+    nothing — it just decides which one a new chat starts in.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        # os.path.abspath("") is the server's own cwd, so an empty box would silently land
+        # somewhere plausible instead of saying it was empty
+        raise ValueError("Empty workspace path")
+    target = os.path.abspath(os.path.expanduser(raw))
+    if not os.path.isdir(target):
+        raise ValueError(f"Not a directory: {target}")
+    global _workspace
+    _workspace = target
+    return target
+
+
+def _same_dir(a: str, b: str) -> bool:
+    """Compare directory paths the way the filesystem does.
+
+    Windows is case-insensitive and accepts both separators, so `C:\\Proj` and `c:/proj` are one
+    directory; comparing the strings made the sidebar look empty after typing it the other way.
+    """
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def _known_workspaces() -> list[str]:
+    """Directories that already have transcripts, newest first, the current one leading.
+
+    Without this, switching away leaves the previous path nowhere in the UI and you have to
+    retype it from memory.
+    """
+    seen: dict[str, float] = {}
+    for entry in [s.info() for s in _sessions.values()] + list(_disk_meta.values()):
+        cwd = entry.get("cwd")
+        if cwd:
+            seen[cwd] = max(seen.get(cwd, 0.0), float(entry.get("created") or 0.0))
+    seen.setdefault(_workspace, 0.0)
+    rest = sorted((cwd for cwd in seen if not _same_dir(cwd, _workspace)), key=lambda cwd: seen[cwd], reverse=True)
+    return [_workspace, *rest]
+
+
+def _state_payload() -> dict:
+    with _sessions_lock:
+        info = [s.info() for s in _sessions.values()]
+    live = {entry["id"] for entry in info}
+    info += [meta for sid, meta in _disk_meta.items() if sid not in live]
+    # the sidebar is the workspace's chats, not every chat ever recorded
+    info = [entry for entry in info if _same_dir(entry["cwd"], _workspace)]
+    info.sort(key=lambda entry: entry["created"], reverse=True)
+    config = _settings()
+    return {
+        "sessions": info,
+        "cwd": _workspace,
+        "workspaces": _known_workspaces(),
+        "model": config["model"],
+        "askShell": bool(config["ask_shell"]),
+        "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
+        "hasKey": bool(config.get("api_key")),
+    }
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> ThreadingHTTPServer:
     """Start the UI server; returns it so callers (and tests) can shut it down."""
-    global _workspace
-    _workspace = os.path.abspath(cwd or _workspace)
+    _load_workspace(cwd or _workspace)
     _scan_sessions()
     _open_initial_session()
     server = ThreadingHTTPServer((host, port), Handler)
@@ -735,6 +886,8 @@ def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> 
 
 def main(argv: list[str] | None = None) -> int:
     import sys
+
+    tolerate_console_encoding()
 
     args = list(sys.argv[1:] if argv is None else argv)
 

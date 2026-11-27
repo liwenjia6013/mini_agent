@@ -381,14 +381,94 @@ async function deleteSession(s) {
   else await newSession();
 }
 
+/* --------------------------------------------------------------- workspace */
+
+let wsPaths = [];
+
+function renderWorkspaceChips(paths) {
+  wsPaths = paths;
+  const box = $("wsRecent");
+  box.textContent = "";
+  for (const path of paths) {
+    if (path === state.cwd) continue;
+    const chip = document.createElement("button");
+    chip.className = "ws-chip";
+    chip.type = "button";
+    chip.title = path;
+    chip.textContent = path;
+    chip.onclick = () => switchWorkspace(path);
+    box.appendChild(chip);
+  }
+}
+
+function openWorkspaceEditor(open) {
+  const box = $("wsEdit");
+  box.hidden = !open;
+  $("wsErr").hidden = true;
+  if (!open) return;
+  const input = $("wsInput");
+  input.value = state.cwd;
+  input.title = state.cwd; // the box clips a long path; hovering gives the whole thing
+  input.focus();
+  input.select();
+}
+
+async function switchWorkspace(path) {
+  // no local guard here: the server already rejects an empty or non-directory path, and two
+  // copies of that rule is how one of them ends up silently doing nothing
+  try {
+    const data = await api("/api/workspace", { path: String(path || "") });
+    closeStream(); // the stream belongs to a session in the old workspace
+    openWorkspaceEditor(false);
+    state.cwd = data.cwd;
+    renderSessions(data.sessions || []);
+    renderWorkspaceChips(data.workspaces || []);
+    $("cwd").textContent = data.cwd;
+    $("cwdSide").textContent = data.cwd;
+    $("cwdSide").title = `Switch workspace — ${data.cwd}`;
+    $("cwd").title = data.cwd;
+    $("emptyCwd").textContent = data.cwd;
+    const next = (data.sessions || [])[0];
+    if (next) await openSession(next.id);
+    else await newSession();
+  } catch (err) {
+    $("wsErr").textContent = String(err.message || err);
+    $("wsErr").hidden = false;
+  }
+}
+
+async function pickWorkspace() {
+  // The dialog is the OS's, opened by the server: the page cannot see a real path, only
+  // opaque file handles. While it is up this request is simply pending.
+  const btn = $("wsPick");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Choosing…";
+  $("wsErr").hidden = true;
+  try {
+    const data = await api("/api/workspace/pick", {});
+    if (data.cancelled) return; // the box keeps whatever it had
+    $("wsInput").value = data.path;
+    $("wsInput").title = data.path;
+    await switchWorkspace(data.path);
+  } catch (err) {
+    $("wsErr").textContent = String(err.message || err);
+    $("wsErr").hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
 async function refreshState() {
   const data = await api("/api/state");
   state.cwd = data.cwd;
   state.model = data.model || state.model;
   $("cwd").textContent = data.cwd;
   $("cwdSide").textContent = data.cwd;
-  $("cwdSide").title = data.cwd;
+  $("cwdSide").title = `Switch workspace — ${data.cwd}`;
   $("cwd").title = data.cwd;
+  renderWorkspaceChips(data.workspaces || []);
   $("model").textContent = state.model || "model";
   state.askShell = data.askShell !== false;
   state.hasKey = !!data.hasKey;
@@ -786,6 +866,21 @@ function boot() {
   }
   $("newBtn").onclick = () => newSession();
   $("menuBtn").onclick = () => $("side").classList.toggle("open");
+
+  $("cwdSide").onclick = () => openWorkspaceEditor($("wsEdit").hidden);
+  $("wsCancel").onclick = () => openWorkspaceEditor(false);
+  $("wsGo").onclick = () => switchWorkspace($("wsInput").value);
+  $("wsPick").onclick = () => pickWorkspace();
+  $("wsInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      switchWorkspace($("wsInput").value);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      openWorkspaceEditor(false);
+    }
+  });
   sendBtn.onclick = () => (state.busy ? stop() : send());
 
   input.addEventListener("input", autoGrow);

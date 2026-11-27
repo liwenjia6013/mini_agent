@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-from .core import Agent
+from .core import Agent, tolerate_console_encoding
 
 __all__ = ["main"]
 
@@ -70,6 +70,7 @@ def _run(agent: Agent, prompt: str, json_mode: bool) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    tolerate_console_encoding()
     args = list(sys.argv[1:] if argv is None else argv)
     json_mode = "--json" in args
     args = [a for a in args if a != "--json"]

@@ -18,7 +18,18 @@
     <div class="sessions" id="sessions"></div>
     <div class="side-foot">
       <div class="foot-label">workspace</div>
-      <div class="foot-path" id="cwdSide">—</div>
+      <button class="foot-path" id="cwdSide" title="Switch workspace">—</button>
+      <div class="ws-edit" id="wsEdit" hidden>
+        <input id="wsInput" type="text" spellcheck="false" placeholder="~/Projects/some-repo"
+               aria-label="Workspace path" />
+        <div class="ws-recent" id="wsRecent"></div>
+        <div class="ws-actions">
+          <button class="btn" id="wsPick" type="button">Browse…</button>
+          <button class="btn" id="wsCancel" type="button">Cancel</button>
+          <button class="btn primary" id="wsGo" type="button">Switch</button>
+        </div>
+        <div class="ws-err" id="wsErr" hidden></div>
+      </div>
     </div>
   </aside>
 

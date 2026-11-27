@@ -4,9 +4,12 @@ exercised without a network or an API key.  Run: python -m pytest -q  (or python
 """
 from __future__ import annotations
 
+import io
 import json
 import locale
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,6 +17,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from unittest import mock  # noqa: E402
 
 from mini_agent import (  # noqa: E402
     Agent,
@@ -23,7 +28,10 @@ from mini_agent import (  # noqa: E402
     create_read_tool,
     create_write_tool,
     normalize_base_url,
+    tolerate_console_encoding,
 )
+from mini_agent import web  # noqa: E402
+from mini_agent.tools import _matches_glob, _shell_command  # noqa: E402
 from mini_agent.core import MAX_CONTEXT_CHARS  # noqa: E402
 
 
@@ -65,6 +73,121 @@ class FakeLLM:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class ChooserTest(unittest.TestCase):
+    """`_pick_folder` shells out to the OS. These fake the process, not a directory.
+
+    Cancel from AppleScript is error -128 (userCanceledErr). Treating it as a failure would
+    show an error every time someone opens the chooser and changes their mind.
+    """
+
+    def _with(self, returncode, stdout="", stderr=""):
+        import subprocess
+        from unittest import mock
+        done = subprocess.CompletedProcess([], returncode, stdout, stderr)
+        with mock.patch("mini_agent.web.subprocess.run", return_value=done), \
+             mock.patch("mini_agent.web.sys.platform", "darwin"):
+            return web._pick_folder()
+
+    def test_cancel_is_not_an_error(self):
+        self.assertEqual(self._with(1, stderr="execution error: User canceled. (-128)"), "")
+        self.assertEqual(self._with(1, stderr="28:35: execution error: (-128)"), "")
+
+    def test_a_chosen_folder_comes_back_trimmed(self):
+        self.assertEqual(self._with(0, stdout="/Users/someone/Projects/x/\n"), "/Users/someone/Projects/x/")
+
+    def test_a_real_failure_is_raised_not_swallowed(self):
+        with self.assertRaises(RuntimeError):
+            self._with(1, stderr="osascript: command not found")
+
+
+class WindowsCompatTest(unittest.TestCase):
+    """Windows behaviour that can be checked from anywhere: the inputs nt returns, not the OS.
+
+    No Windows machine is available here, so these feed the exact values ntpath produces and
+    the exact code page a redirected Windows stdout uses. They do not prove the whole platform.
+    """
+
+    def test_a_glob_with_a_path_matches_a_windows_relative_path(self):
+        """ntpath.relpath gives `src\\deep\\c.ts`; a pattern with `/` must still match it."""
+        self.assertTrue(_matches_glob("src\\deep\\c.ts", "c.ts", "src/**/*.ts"))
+        self.assertTrue(_matches_glob("src\\b.py", "b.py", "src/*.py"))
+        self.assertTrue(_matches_glob("src\\deep\\c.ts", "c.ts", "src/*/*.ts"))
+        self.assertTrue(_matches_glob("a.py", "a.py", "*.py"))
+        # and it must not start matching things it did not before
+        self.assertFalse(_matches_glob("other\\b.py", "b.py", "src/*.py"))
+        self.assertFalse(_matches_glob("src\\deep\\c.ts", "c.ts", "src/*.rb"))
+
+    def test_the_windows_shell_is_cmd_and_git_bash_is_honoured(self):
+        """Two shells, two argument shapes; the wrong one silently fails to run the command."""
+        with mock.patch("mini_agent.tools.os.name", "nt"), \
+             mock.patch.dict(os.environ, {"COMSPEC": r"C:\Windows\system32\cmd.exe"}, clear=False):
+            os.environ.pop("SHELL", None)
+            self.assertEqual(_shell_command("dir"), [r"C:\Windows\system32\cmd.exe", "/d", "/c", "dir"])
+            os.environ["SHELL"] = r"C:\Program Files\Git\bin\bash.exe"
+            self.assertEqual(_shell_command("ls"), [r"C:\Program Files\Git\bin\bash.exe", "-lc", "ls"])
+
+    def test_the_console_encoding_does_not_kill_a_run(self):
+        """A redirected Windows stdout is the ANSI code page; `→` there is a crash without this."""
+        buf = io.BytesIO()
+        fake = io.TextIOWrapper(buf, encoding="cp1252", errors="strict", write_through=True)
+        real_out, real_err = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = fake
+        try:
+            with self.assertRaises(UnicodeEncodeError):  # precondition: this is what crashes
+                print("\u2192 read a.py")
+            tolerate_console_encoding()
+            print("\u2192 read a.py")  # must not raise now
+        finally:
+            sys.stdout, sys.stderr = real_out, real_err
+        self.assertIn(b"read a.py", buf.getvalue())
+
+    def test_the_windows_chooser_gets_a_utf8_path_out_of_its_temp_file(self):
+        """PowerShell is unavailable here, so this checks the contract it must keep.
+
+        The script must write UTF-8 to a temp file (a redirected stdout would be the console
+        code page, and 桌面 would arrive as mojibake), we must read it back, and the file must
+        not survive the call. Cancel is an empty file, not an error.
+        """
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            script = argv[-1]
+            self.assertIn("-NoProfile", argv)
+            self.assertIn("-Sta", argv)
+            self.assertIn("[Text.Encoding]::UTF8", script)
+            target = re.search(r"WriteAllText\('([^']+)'", script).group(1)
+            seen["path"] = target
+            if seen.get("cancel"):
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("C:\\Users\\\u6211\\\u684c\u9762\\proj")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch("mini_agent.web.os.name", "nt"), \
+             mock.patch("mini_agent.web.sys.platform", "win32"), \
+             mock.patch("mini_agent.web.subprocess.run", fake_run):
+            got = web._pick_folder()
+            self.assertEqual(got, "C:\\Users\\\u6211\\\u684c\u9762\\proj")
+            self.assertFalse(os.path.exists(seen["path"]), "temp file left behind")
+
+            seen["cancel"] = True
+            self.assertEqual(web._pick_folder(), "")
+            self.assertFalse(os.path.exists(seen["path"]), "temp file left behind after cancel")
+
+    def test_a_transcript_line_written_on_windows_still_parses(self):
+        """Text mode writes \r\n on Windows; the scanner reads bytes and splits on \n."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crlf.jsonl")
+            with open(path, "wb") as fh:
+                fh.write(b'{"type": "_session", "title": "crlf chat", "cwd": "/w", "created": 5.0}\r\n')
+                fh.write(b'{"type": "user", "text": "hi"}\r\n')
+                fh.write(b'{"type": "_messages", "messages": [{"role": "user", "content": "a"}]}\r\n')
+            meta = web._scan_one(path, "crlf")
+            self.assertEqual(meta["title"], "crlf chat")
+            self.assertEqual(meta["created"], 5.0)
+            self.assertEqual(meta["messages"], 1)
 
 
 class LoopTest(unittest.TestCase):

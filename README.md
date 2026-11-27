@@ -24,8 +24,8 @@ python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
 python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
-python3 tests/test_mini_agent.py               # 9 checks, no API key needed
-python3 tests/test_web.py                      # 20 checks: SSE, replay, approval, CSRF, persistence, scale
+python3 tests/test_mini_agent.py               # 20 checks, no API key needed
+python3 tests/test_web.py                      # 27 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
 ```
 
 The web UI drives the same `Agent.run` the CLI does and streams its events to the page:
@@ -36,6 +36,19 @@ prompt before every shell command (`ask before shell`, on by default).
 over `EventSource`. That split is what lets a turn outlive its tab: close the browser mid-run,
 reopen, and the page re-attaches and catches up from the last `seq` it rendered. Heartbeats
 every 15s keep a long tool call from looking like a dead stream, and `stream_end` closes it.
+
+**The workspace is a scope, not a startup flag.** Click the path in the sidebar footer to
+switch directories: `POST /api/workspace {path}` validates it, and the sidebar then lists that
+directory's chats only — the newest reopens, or a blank one starts. Previously seen workspaces
+are offered as chips, so switching back does not need the path retyped. `--cwd` only sets the
+initial one.
+
+**Browse…** opens the real OS folder chooser via `POST /api/workspace/pick`: AppleScript
+`choose folder` on macOS, PowerShell `FolderBrowserDialog` on Windows, `zenity`/`kdialog` on
+Linux desktops (501 with a message elsewhere, and the text box stays as the fallback). It has
+to run on the server — a browser's `webkitdirectory` only ever sees relative paths — so it is
+loopback-only and behind the CSRF header, one dialog at a time, and Cancel is a normal answer
+rather than an error.
 
 **Sessions persist** to `~/.mini_agent/sessions/<id>.jsonl` (mode 0600, append-only): every
 event for replay, plus a `_messages` record of the model context so a resumed chat keeps its
@@ -79,6 +92,25 @@ chat gets a permanent rejection, and with sessions persisted there is no restart
 | `fetch` + manual SSE buffer | `urllib` line iterator | urllib already yields decoded lines |
 | POSIX-only shell | `cmd.exe /d /c` on Windows, `$SHELL` elsewhere | Windows has no `/bin/sh`; the tool description tells the model to stay portable |
 | `grep` / `find` / `ls` (official SDK) | **included** | pi_tool has none of the three, so the model had to `bash grep` or read files one by one |
+
+## Windows
+
+Standard library only, no POSIX-only calls (`select`, `fcntl`, `signal`, `fork` are not used),
+so the server and the tools run under `py -3 -m mini_agent.web`. What is Windows-specific:
+
+| | how |
+|---|---|
+| shell | `cmd.exe /d /c <cmd>` (`/d` skips AutoRun scripts in the registry); `bash -lc` only when `SHELL` points at Git Bash |
+| shell output | decoded as UTF-8 first, then the console code page — `dir` on Chinese Windows is GBK |
+| redirected stdout | `errors="replace"` at startup, or the CLI's own `→`/`←` would raise `UnicodeEncodeError` under a pipe |
+| globs | `src/**/*.ts` normalises `\` to `/`, since `ntpath.relpath` returns backslashes |
+| workspace compare | `os.path.normcase`, so `C:\Proj` and `c:/proj` are the same scope |
+| folder chooser | PowerShell `FolderBrowserDialog`, run with `-Sta`; the path comes back through a UTF-8 temp file rather than stdout |
+| transcripts | written in text mode (`\r\n`) and read back as bytes — both sides tolerate it |
+
+Not verified on a Windows machine: the PowerShell branch and `cmd.exe` are covered by tests that
+feed the values Windows would produce, not by running there. Mode bits (`0600`) are a no-op on
+Windows, so the tests skip that assertion there and the file is only as private as the user's ACLs.
 
 Custom tools are plain dicts (`name` / `description` / `parameters` / `execute(args, ctx)`);
 unlike pi's `Agent`, `Agent.run` yields events instead of calling a callback, and

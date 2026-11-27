@@ -118,10 +118,34 @@ button { font: inherit; color: inherit; cursor: pointer; }
   color: var(--text-dim);
 }
 .foot-path {
-  font: 11.5px/1.5 var(--mono); color: var(--text-muted);
+  display: block; width: 100%; border: 0; background: transparent; padding: 0;
+  font: 11.5px/1.5 var(--mono); color: var(--text-muted); cursor: pointer;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   direction: rtl; text-align: left;
 }
+.foot-path:hover, .foot-path:focus-visible { color: var(--text); }
+
+.ws-edit { margin-top: 8px; }
+.ws-edit input {
+  width: 100%; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--bg);
+  color: var(--text); font: 11.5px/1.4 var(--mono);
+}
+.ws-edit input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.ws-recent { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.ws-recent:empty { display: none; }
+.ws-chip {
+  border: 0; border-radius: 5px; padding: 3px 6px; max-width: 100%;
+  background: var(--bg-hover); color: var(--text-muted);
+  font: 10.5px/1.4 var(--mono); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl;
+}
+.ws-chip:hover { background: var(--bg-selected); color: var(--text); }
+.ws-actions { display: flex; gap: 6px; margin-top: 8px; }
+.ws-actions .btn { padding: 4px 9px; font-size: 12px; }
+#wsPick { margin-right: auto; }  /* Browse sits left, the two answers right */
+.ws-err { margin-top: 6px; font: 11px/1.5 var(--ui); color: var(--danger); }
+.ws-err[hidden] { display: none; }
 
 /* -------------------------------------------------------------------- main */
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }

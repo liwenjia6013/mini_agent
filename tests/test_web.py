@@ -43,6 +43,15 @@ def _get(port: int, path: str) -> dict:
         return json.loads(resp.read())
 
 
+def _get_status(port: int, path: str) -> int:
+    """Status of a GET that is allowed to fail (urlopen raises on 4xx/5xx)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as resp:
+            return resp.status
+    except urllib.error.HTTPError as err:
+        return err.code
+
+
 def _sse_frames(port: int, session: str, since: int = 0, timeout: float = 30) -> list[dict]:
     """Read /api/events to the end — the server closes after `stream_end`."""
     url = f"http://127.0.0.1:{port}/api/events?session={session}&since={since}"
@@ -194,7 +203,8 @@ class WebTest(unittest.TestCase):
 
         path = os.path.join(web.SESSIONS_DIR, f"{sid}.jsonl")
         self.assertTrue(os.path.exists(path))
-        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        if os.name != "nt":  # Windows has no mode bits; chmod there is a no-op, not a failure
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
 
         # a cold process: nothing in memory, everything read back off the transcript
         with web._sessions_lock:
@@ -276,6 +286,104 @@ class WebTest(unittest.TestCase):
         self.assertEqual(everything["offset"], 0)
         self.assertEqual(len(everything["events"]), 3000)
 
+    def test_the_folder_chooser_returns_a_path_and_treats_cancel_as_normal(self):
+        """The dialog is the OS's, so stub the picker and prove the wiring around it."""
+        chosen = os.path.join(self.tmp.name, "picked-dir")
+        os.makedirs(chosen)
+
+        original = web._pick_folder
+        try:
+            web._pick_folder = lambda: chosen
+            status, body = _post(self.port, "/api/workspace/pick", {})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(os.path.realpath(body["path"]), os.path.realpath(chosen))
+
+            # Cancel must not look like an error, and must not move the workspace
+            web._pick_folder = lambda: ""
+            before = _get(self.port, "/api/state")["cwd"]
+            status, body = _post(self.port, "/api/workspace/pick", {})
+            self.assertEqual(status, 200)
+            self.assertTrue(body.get("cancelled"))
+            self.assertEqual(_get(self.port, "/api/state")["cwd"], before)
+
+            # no chooser on this platform: say so instead of pretending it worked
+            def boom():
+                raise RuntimeError("no folder chooser on this platform")
+            web._pick_folder = boom
+            status, body = _post(self.port, "/api/workspace/pick", {})
+            self.assertEqual(status, 501)
+            self.assertIn("no folder chooser", body["error"])
+        finally:
+            web._pick_folder = original
+
+        # and the dialog is CSRF-guarded like every other POST
+        self.assertEqual(_post(self.port, "/api/workspace/pick", {}, header=False)[0], 403)
+
+    def test_only_one_folder_chooser_can_be_open(self):
+        """A second click must not stack a second modal on the desktop."""
+        gate = threading.Event()
+        original = web._pick_folder
+        web._pick_folder = lambda: (gate.wait(5), "")[1]
+        try:
+            threading.Thread(target=lambda: _post(self.port, "/api/workspace/pick", {}), daemon=True).start()
+            deadline = time.time() + 3
+            while time.time() < deadline and web._pick_lock.acquire(blocking=False):
+                web._pick_lock.release()  # wait until the first request holds it
+                time.sleep(0.02)
+            status, body = _post(self.port, "/api/workspace/pick", {})
+            self.assertEqual(status, 409, body)
+        finally:
+            gate.set()
+            web._pick_folder = original
+            time.sleep(0.2)
+            if web._pick_lock.locked():
+                web._pick_lock.release()
+
+    def test_switching_workspace_changes_the_scope_of_the_sidebar(self):
+        """The workspace is the scope: chat in one directory, switch, and the list follows."""
+        other = os.path.join(self.tmp.name, "other-repo")
+        os.makedirs(other)
+
+        status, created = _post(self.port, "/api/sessions", {"cwd": self.tmp.name})
+        self.assertEqual(status, 201)
+        mine = created["session"]["id"]
+
+        status, state = _post(self.port, "/api/workspace", {"path": other})
+        self.assertEqual(status, 200, state)
+        self.assertEqual(os.path.realpath(state["cwd"]), os.path.realpath(other))
+        self.assertNotIn(mine, [s["id"] for s in state["sessions"]], "a chat from another workspace leaked in")
+        # the new workspace gets a chat of its own, so the page always has somewhere to type
+        self.assertEqual(len(state["sessions"]), 1)
+        self.assertEqual(os.path.realpath(state["sessions"][0]["cwd"]), os.path.realpath(other))
+
+        # both directories are remembered, so switching back does not need the path retyped
+        self.assertIn(os.path.realpath(other), [os.path.realpath(p) for p in state["workspaces"]])
+        self.assertIn(os.path.realpath(self.tmp.name), [os.path.realpath(p) for p in state["workspaces"]])
+
+        # a new chat in the new workspace really uses the new cwd
+        status, fresh = _post(self.port, "/api/sessions", {"cwd": state["cwd"]})
+        self.assertEqual(status, 201)
+        session = web._get_session(fresh["session"]["id"])
+        self.assertEqual(os.path.realpath(session.agent.cwd), os.path.realpath(other))
+
+        # and switching back brings the original chat into view again
+        status, back = _post(self.port, "/api/workspace", {"path": self.tmp.name})
+        self.assertEqual(status, 200)
+        self.assertIn(mine, [s["id"] for s in back["sessions"]])
+
+    def test_switching_to_something_that_is_not_a_directory_is_rejected(self):
+        before = _get(self.port, "/api/state")["cwd"]
+        missing = os.path.join(self.tmp.name, "nope")
+        status, body = _post(self.port, "/api/workspace", {"path": missing})
+        self.assertEqual(status, 400)
+        self.assertIn("Not a directory", body["error"])
+        # the workspace did not move
+        self.assertEqual(_get(self.port, "/api/state")["cwd"], before)
+
+        a_file = os.path.join(self.tmp.name, "hello.txt")
+        self.assertEqual(_post(self.port, "/api/workspace", {"path": a_file})[0], 400)
+        self.assertEqual(_post(self.port, "/api/workspace", {"path": ""})[0], 400)
+
     def test_a_resumed_chat_uses_the_current_system_prompt(self):
         """Editing the prompt in Settings must reach a chat that was reopened from disk.
 
@@ -336,6 +444,33 @@ class WebTest(unittest.TestCase):
         self.assertFalse(os.path.exists(path), "the deleted transcript came back")
         self.assertIsNone(web._get_session(sid))
         self.assertEqual(_post(self.port, "/api/abort", {"session": sid})[0], 404)
+
+    def test_a_workspace_is_recognised_regardless_of_separator_or_case(self):
+        """Windows paths are case-insensitive and take both separators; the scope must agree."""
+        self.assertTrue(web._same_dir("/a/b", "/a/b/"))
+        self.assertTrue(web._same_dir("/a//b", "/a/b"))
+        if os.name == "nt":  # case folding is a Windows-only concern; posix keeps them apart
+            self.assertTrue(web._same_dir(r"C:\Proj", r"c:/proj"))
+        else:
+            self.assertFalse(web._same_dir("/A/b", "/a/b"))
+
+    def test_a_session_id_cannot_reach_outside_the_sessions_directory(self):
+        """The id becomes a filename, so a traversal-shaped one must be refused everywhere."""
+        outside = os.path.join(self.tmp.name, "outside.jsonl")
+        with open(outside, "w") as fh:
+            fh.write(json.dumps({"type": "_session", "title": "private", "cwd": self.tmp.name, "created": 1.0}) + "\n")
+
+        for bad in ("../outside", "..\\outside", "..", "a/b", "a\\b", "c:\\x"):
+            self.assertEqual(_get_status(self.port, f"/api/session?id={bad}"), 404, bad)
+            # the delete route resolves the session first, so it 404s before reaching the fs
+            status, body = _post(self.port, "/api/session/delete", {"session": bad})
+            self.assertIn(status, (200, 404), bad)
+            self.assertFalse(body.get("ok"), bad)
+            self.assertEqual(_post(self.port, "/api/abort", {"session": bad})[0], 404, bad)
+
+        self.assertTrue(os.path.exists(outside), "a traversal id deleted a file outside the sessions dir")
+        self.assertEqual(web._get_session("../outside"), None)
+        self.assertFalse(web._delete_session("../outside"))
 
     def test_delete_removes_the_transcript(self):
         status, created = _post(self.port, "/api/sessions", {"cwd": self.tmp.name})
@@ -427,8 +562,9 @@ class WebTest(unittest.TestCase):
         self.assertEqual(shown["model"], "m1")
         self.assertEqual(shown["max_turns"], 12)
 
-        # the file is what persists, and it is not world-readable
-        self.assertEqual(oct(os.stat(self.settings_path).st_mode & 0o777), "0o600")
+        # the file is what persists, and it is not world-readable (a no-op on Windows)
+        if os.name != "nt":
+            self.assertEqual(oct(os.stat(self.settings_path).st_mode & 0o777), "0o600")
         with open(self.settings_path) as fh:
             self.assertEqual(json.load(fh)["api_key"], "sk-secret-9876")
 

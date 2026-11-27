@@ -1,7 +1,7 @@
 """mini_agent — a Python port of pi-agent-core: one loop, seven tools, no SDK."""
 from __future__ import annotations
 
-from .core import DEFAULT_SYSTEM_PROMPT, Agent, ToolContext, parse_args
+from .core import DEFAULT_SYSTEM_PROMPT, Agent, ToolContext, parse_args, tolerate_console_encoding
 from .llm import build_tool_spec, normalize_base_url, stream_chat
 from .tools import (
     TOOL_NAMES,
@@ -34,5 +34,6 @@ __all__ = [
     "normalize_base_url",
     "parse_args",
     "stream_chat",
+    "tolerate_console_encoding",
 ]
 __version__ = "0.1.0"
