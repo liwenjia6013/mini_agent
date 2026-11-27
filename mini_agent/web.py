@@ -9,6 +9,7 @@ page shows streaming text, thinking, and tool calls as they happen.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -20,6 +21,10 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+if __package__ in (None, ""):  # ran as a file (`python3 mini_agent/web.py`), not as a module
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "mini_agent"
 
 from .core import DEFAULT_SYSTEM_PROMPT, Agent, tolerate_console_encoding
 from .llm import stream_chat
@@ -903,7 +908,14 @@ def main(argv: list[str] | None = None) -> int:
     host = take("--host", "127.0.0.1")
     cwd = os.path.abspath(take("--cwd", os.getcwd()))
 
-    server = serve(host, port, cwd)
+    try:
+        server = serve(host, port, cwd)
+    except OSError as err:
+        if err.errno not in (errno.EADDRINUSE, errno.EACCES):
+            raise
+        # a traceback here reads like a bug in the app; it is just a taken port
+        raise SystemExit(f"cannot listen on {host}:{port} — {err.strerror}. "
+                         f"Another copy is probably running; try --port {port + 1}") from None
     print(f"mini_agent web · {_model_config()['model']} · {cwd}\nhttp://{host}:{server.server_port}", flush=True)
     try:
         server.serve_forever()

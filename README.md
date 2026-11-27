@@ -17,18 +17,25 @@ tests/      fake-SSE-server end-to-end checks for the loop and the web layer
 
 ## Use
 
+Run from the **repository root** — `-m` resolves the package, so a stray `cd` into
+`mini_agent/` turns relative imports into `ImportError`.
+
 ```bash
 export OPENAI_BASE_URL=https://api.openai.com/v1   # or LLM_BASE_URL
 export OPENAI_API_KEY=sk-...                       # or LLM_API_KEY
 export OPENAI_MODEL=gpt-4o-mini                    # or LLM_MODEL
 
+python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
 python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
-python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
 python3 tests/test_mini_agent.py               # 20 checks, no API key needed
-python3 tests/test_web.py                      # 27 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
+python3 tests/test_web.py                      # 28 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
 ```
+
+No key in this repo: the UI's ⚙ button saves one to `~/.mini_agent/settings.json` (0600), which
+takes precedence over the environment. Running the files directly
+(`python3 mini_agent/web.py`) works too — each entry point sets its own `__package__`.
 
 The web UI drives the same `Agent.run` the CLI does and streams its events to the page:
 markdown answers, collapsible thinking, tool cards with args + output, and a **Run / Deny**

@@ -445,6 +445,38 @@ class WebTest(unittest.TestCase):
         self.assertIsNone(web._get_session(sid))
         self.assertEqual(_post(self.port, "/api/abort", {"session": sid})[0], 404)
 
+    def test_both_entry_files_run_as_scripts_not_just_as_modules(self):
+        """`python3 mini_agent/web.py` used to die on `from .core import ...`.
+
+        Nothing in the package imports the entry points, so `-m` was the only working form and
+        the failure read like a broken install. Each file now sets `__package__` itself.
+        """
+        import socket
+        import subprocess
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        entry = os.path.join(root, "mini_agent", "web.py")
+
+        # occupy a port, then start the file directly: reaching *our* message proves the imports
+        # resolved, because an ImportError would print a traceback instead
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen(1)
+            port = taken.getsockname()[1]
+            done = subprocess.run([sys.executable, entry, "--port", str(port)],
+                                  capture_output=True, text=True, timeout=60, cwd="/")
+        output = done.stdout + done.stderr
+        self.assertNotIn("ImportError", output)
+        self.assertNotIn("relative import", output)
+        self.assertIn("cannot listen", output)
+
+        # the CLI file: no API key is configured, so it reports that and exits — imports worked
+        cli = subprocess.run([sys.executable, os.path.join(root, "mini_agent", "__main__.py"), "--json", "hi"],
+                             capture_output=True, text=True, timeout=60, cwd="/",
+                             env={**os.environ, "OPENAI_API_KEY": "", "LLM_API_KEY": ""})
+        self.assertNotIn("ImportError", cli.stdout + cli.stderr)
+        self.assertIn("Missing API key", cli.stdout + cli.stderr)
+
     def test_a_workspace_is_recognised_regardless_of_separator_or_case(self):
         """Windows paths are case-insensitive and take both separators; the scope must agree."""
         self.assertTrue(web._same_dir("/a/b", "/a/b/"))

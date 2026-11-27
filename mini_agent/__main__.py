@@ -10,6 +10,10 @@ import json
 import os
 import sys
 
+if __package__ in (None, ""):  # ran as a file (`python3 mini_agent/__main__.py`), not as a module
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "mini_agent"
+
 from .core import Agent, tolerate_console_encoding
 
 __all__ = ["main"]
