@@ -4,11 +4,11 @@ exercised without a network or an API key.  Run: python -m pytest -q  (or python
 """
 from __future__ import annotations
 
+import base64
 import io
 import json
 import locale
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -143,38 +143,52 @@ class WindowsCompatTest(unittest.TestCase):
             sys.stdout, sys.stderr = real_out, real_err
         self.assertIn(b"read a.py", buf.getvalue())
 
-    def test_the_windows_chooser_gets_a_utf8_path_out_of_its_temp_file(self):
-        """PowerShell is unavailable here, so this checks the contract it must keep.
+    def test_the_windows_chooser_decodes_a_path_whatever_the_code_page(self):
+        """PowerShell is unavailable here, so fake it and check the contract.
 
-        The script must write UTF-8 to a temp file (a redirected stdout would be the console
-        code page, and 桌面 would arrive as mojibake), we must read it back, and the file must
-        not survive the call. Cancel is an empty file, not an error.
+        The script must emit base64 (ASCII, so neither the console code page nor a BOM can
+        corrupt the path), and we must decode it. A Chinese path is the case that breaks when
+        the encoding is left to the pipe — 桌面 in UTF-8 is not representable as cp936 text.
         """
+        path = "C:\\Users\\\u6211\\\u684c\u9762\\proj"
         seen = {}
 
         def fake_run(argv, **kwargs):
             script = argv[-1]
             self.assertIn("-NoProfile", argv)
             self.assertIn("-Sta", argv)
-            self.assertIn("[Text.Encoding]::UTF8", script)
-            target = re.search(r"WriteAllText\('([^']+)'", script).group(1)
-            seen["path"] = target
+            self.assertIn("ToBase64String", script)
+            self.assertIn("GetBytes($d.SelectedPath)", script)
+            self.assertNotIn("WriteAllText", script, "a file round-trip brings the BOM back")
+            seen["argv"] = argv
             if seen.get("cancel"):
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            with open(target, "w", encoding="utf-8") as fh:
-                fh.write("C:\\Users\\\u6211\\\u684c\u9762\\proj")
-            return subprocess.CompletedProcess(argv, 0, "", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")  # Cancel prints nothing
+            # exactly what PowerShell's stdout carries: base64, plus the CRLF it appends
+            return subprocess.CompletedProcess(
+                argv, 0, base64.b64encode(path.encode("utf-8")).decode("ascii") + "\r\n", "")
 
         with mock.patch("mini_agent.web.os.name", "nt"), \
              mock.patch("mini_agent.web.sys.platform", "win32"), \
              mock.patch("mini_agent.web.subprocess.run", fake_run):
-            got = web._pick_folder()
-            self.assertEqual(got, "C:\\Users\\\u6211\\\u684c\u9762\\proj")
-            self.assertFalse(os.path.exists(seen["path"]), "temp file left behind")
-
+            self.assertEqual(web._pick_folder(), path)
             seen["cancel"] = True
-            self.assertEqual(web._pick_folder(), "")
-            self.assertFalse(os.path.exists(seen["path"]), "temp file left behind after cancel")
+            self.assertEqual(web._pick_folder(), "", "Cancel must be silent, not an error")
+
+    def test_a_bom_in_the_chooser_result_would_not_be_a_directory(self):
+        """Why the chooser must not rely on a UTF-8 file: the BOM lands inside the path.
+
+        [Text.Encoding]::UTF8 is UTF8Encoding(true) — it writes EF BB BF first, and U+FEFF is
+        not whitespace, so .strip() keeps it. This is the shape of the Windows report: the
+        folder was picked correctly and still came back as "Not a directory".
+        """
+        decorated = "\ufeffC:\\Users\\me\\Desktop"
+        self.assertFalse(os.path.isdir(decorated))
+        self.assertTrue(decorated.startswith("\ufeff"))
+        self.assertEqual(decorated.strip(), decorated, "strip() cannot remove it")
+        self.assertEqual(decorated.encode("utf-8")[:3], b"\xef\xbb\xbf")
+        # decoding with -sig is the one way it disappears
+        decoded = b"\xef\xbb\xbf" + "C:\\Users\\me\\Desktop".encode("utf-8")
+        self.assertFalse(decoded.decode("utf-8-sig").startswith("\ufeff"))
 
     def test_a_transcript_line_written_on_windows_still_parses(self):
         """Text mode writes \r\n on Windows; the scanner reads bytes and splits on \n."""

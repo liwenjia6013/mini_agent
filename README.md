@@ -29,7 +29,7 @@ python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
 python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
-python3 tests/test_mini_agent.py               # 20 checks, no API key needed
+python3 tests/test_mini_agent.py               # 21 checks, no API key needed
 python3 tests/test_web.py                      # 28 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
 ```
 
@@ -114,8 +114,13 @@ so the server and the tools run under `py -3 -m mini_agent.web`. What is Windows
 | redirected stdout | `errors="replace"` at startup, or the CLI's own `→`/`←` would raise `UnicodeEncodeError` under a pipe |
 | globs | `src/**/*.ts` normalises `\` to `/`, since `ntpath.relpath` returns backslashes |
 | workspace compare | `os.path.normcase`, so `C:\Proj` and `c:/proj` are the same scope |
-| folder chooser | PowerShell `FolderBrowserDialog`, run with `-Sta`; the path comes back through a UTF-8 temp file rather than stdout |
+| folder chooser | PowerShell `FolderBrowserDialog`, run with `-Sta`; the path comes back **base64** so neither the console code page nor a byte-order mark can corrupt it |
 | transcripts | written in text mode (`\r\n`) and read back as bytes — both sides tolerate it |
+
+`[Text.Encoding]::UTF8` writes a BOM. If the chooser passed the path through a UTF-8 file, the
+three bytes landed inside the path, and because U+FEFF is not whitespace `strip()` kept them —
+the folder was picked correctly and still came back as **Not a directory**. Base64 removes both
+that and the code page from the picture, since it is pure ASCII.
 
 Not verified on a Windows machine: the PowerShell branch and `cmd.exe` are covered by tests that
 feed the values Windows would produce, not by running there. Mode bits (`0600`) are a no-op on

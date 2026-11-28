@@ -9,13 +9,14 @@ page shows streaming text, thinking, and tool calls as they happen.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import errno
 import json
 import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -774,34 +775,31 @@ def _pick_folder() -> str:
         return proc.stdout.strip()
 
     if os.name == "nt":
-        # The path goes to a UTF-8 file rather than stdout: a redirected stdout is encoded with
-        # the console code page, so a folder named 桌面 arrived as mojibake. -Sta because
-        # FolderBrowserDialog is a COM dialog and PowerShell 5.1 hosts it more reliably in STA.
-        handle, out_path = tempfile.mkstemp(prefix="mini-agent-cwd-", suffix=".txt")
-        os.close(handle)
+        # The path comes back base64-encoded, which is pure ASCII. Two Windows traps disappear
+        # with it: PowerShell's stdout is encoded with the console code page (a folder named
+        # 桌面 arrived as mojibake), and writing UTF-8 via [Text.Encoding]::UTF8 prepends a BOM,
+        # which is not whitespace — it survives .strip(), so isdir("\ufeffC:\\...") was False and
+        # every folder picked from the dialog came back as "Not a directory".
+        # -Sta: FolderBrowserDialog is COM and PowerShell 5.1 hosts it more reliably in a STA.
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+            "$d.Description = 'Choose a workspace';"
+            "$d.ShowNewFolderButton = $true;"
+            "if ($d.ShowDialog() -eq 'OK') {"
+            " [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) }"
+        )
+        proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-Command", script],
+                              capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
+        encoded = proc.stdout.strip()
+        if not encoded:  # Cancel prints nothing
+            return ""
         try:
-            script = (
-                "Add-Type -AssemblyName System.Windows.Forms;"
-                "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                "$d.Description = 'Choose a workspace';"
-                "$d.ShowNewFolderButton = $true;"
-                "if ($d.ShowDialog() -eq 'OK') {"
-                f" [IO.File]::WriteAllText('{out_path}', $d.SelectedPath, [Text.Encoding]::UTF8) }}"
-            )
-            proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-Command", script],
-                                  capture_output=True, text=True, errors="replace")
-            if proc.returncode != 0:
-                raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
-            try:  # an empty file means Cancel, exactly like the macOS -128 case
-                with open(out_path, encoding="utf-8") as fh:
-                    return fh.read().strip()
-            except OSError:
-                return ""
-        finally:
-            try:
-                os.remove(out_path)
-            except OSError:
-                pass
+            return base64.b64decode(encoded, validate=True).decode("utf-8").strip()
+        except (binascii.Error, UnicodeDecodeError) as err:
+            raise RuntimeError(f"unreadable path from the folder chooser: {err}") from None
 
     # ponytail: GTK/Qt desktops only — no chooser on a bare server, which is where nobody is
     # clicking anyway; the text box stays as the fallback
