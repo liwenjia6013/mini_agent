@@ -29,7 +29,7 @@ python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
 python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
-python3 tests/test_mini_agent.py               # 24 checks, no API key needed
+python3 tests/test_mini_agent.py               # 31 checks, no API key needed
 python3 tests/test_web.py                      # 28 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
 ```
 
@@ -99,7 +99,7 @@ chat gets a permanent rejection, and with sessions persisted there is no restart
 | `rpc.ts` (JSONL stdin/stdout RPC) | `--json` event stream | the RPC existed for the Kotlin plugin; a pipe of events covers scripted hosts |
 | `AbortSignal` | `threading.Event` | `agent.abort()` works from another thread |
 | `fetch` + manual SSE buffer | `urllib` line iterator | urllib already yields decoded lines |
-| POSIX-only shell | `cmd.exe /d /c` on Windows, `$SHELL` elsewhere | Windows has no `/bin/sh`; the tool description tells the model to stay portable |
+| POSIX-only shell | Git Bash if installed, else `cmd.exe /d /c` on Windows; `$SHELL` elsewhere | Windows has no `/bin/sh`; the tool description tells the model to stay portable |
 | `grep` / `find` / `ls` (official SDK) | **included** | pi_tool has none of the three, so the model had to `bash grep` or read files one by one |
 
 ## Windows
@@ -109,14 +109,29 @@ so the server and the tools run under `py -3 -m mini_agent.web`. What is Windows
 
 | | how |
 |---|---|
-| shell | `cmd.exe /d /c <cmd>` (`/d` skips AutoRun scripts in the registry); `bash -lc` only when `SHELL` points at Git Bash |
-| shell output | decoded as UTF-8 first, then the console code page — `dir` on Chinese Windows is GBK |
+| shell | Git Bash if one is installed (**found without `SHELL`**, which Windows never sets — `%ProgramFiles%\Git\bin\bash.exe`), otherwise `cmd.exe /d /c` (`/d` skips AutoRun registry scripts). WSL's `System32\bash.exe` is deliberately not used: it rewrites `C:\` to `/mnt/c/` |
+| shell flags | `-c`, not `-lc` — a login shell sources the profile, which prints banners into the tool result and can reorder `PATH` |
+| shell output | decoded for the shell that produced it: cmd.exe → OEM code page, bash/git/python → UTF-8. "Try UTF-8, fall back" is not enough — cp936 「目录」 is `C4 BF C2 BC`, also valid UTF-8, and decodes to `Ŀ¼` without raising |
+| command timeout | kills the **process tree**, not just the shell. `sleep 5 \| cat` with `timeout=1` was measured at 37s: killing the shell alone leaves `cat` holding stdout, so the read blocked until that child finished |
 | redirected stdout | `errors="replace"` at startup, or the CLI's own `→`/`←` would raise `UnicodeEncodeError` under a pipe |
 | globs | `src/**/*.ts` normalises `\` to `/`, since `ntpath.relpath` returns backslashes |
 | workspace compare | `os.path.normcase`, so `C:\Proj` and `c:/proj` are the same scope |
 | folder chooser | PowerShell `FolderBrowserDialog` on an invisible **TopMost owner form**, run with `-Sta -WindowStyle Hidden`; the path comes back **base64** so neither the console code page nor a byte-order mark can corrupt it |
 | workspace path | a leading `\ufeff` is dropped before the `isdir` check — `strip()` does not remove it, and it turns a real directory into "Not a directory" |
 | transcripts | written in text mode (`\r\n`) and read back as bytes — both sides tolerate it |
+| file line endings | `read` folds CRLF and lone CR to `\n`; `edit` matches on that and restores the file's **own** EOL; `write` uses `newline=""` so content is written verbatim |
+
+Round-tripping a CRLF file used to break in two places. `read` returned `"beta\r"`, and a model
+copying that line back as `oldText` could not match — the file's side had been folded to `\n`
+while its own `\r` survived, so `edit` said "could not find" about text it had just been shown.
+Separately, `write` used the default `newline=None`, which on Windows turns every `\n` into
+`\r\n`, so content that already carried `\r\n` landed as `\r\r\n`. Both tools now agree with
+`edit`, which already wrote with `newline=""`.
+
+Terminating a command is not one call. POSIX gets `start_new_session=True` and `os.killpg`, so the
+whole group dies at once. Windows has no process groups and `TerminateProcess` ends only that one
+handle, so it shells out to `taskkill /F /T /PID`. Both are followed by a bounded
+`communicate(timeout=5)`, because a child that escaped the kill can still pin the pipe open.
 
 `[Text.Encoding]::UTF8` writes a BOM. If the chooser passed the path through a UTF-8 file, the
 three bytes landed inside the path, and because U+FEFF is not whitespace `strip()` kept them —

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -126,7 +127,7 @@ class WindowsCompatTest(unittest.TestCase):
             os.environ.pop("SHELL", None)
             self.assertEqual(_shell_command("dir"), [r"C:\Windows\system32\cmd.exe", "/d", "/c", "dir"])
             os.environ["SHELL"] = r"C:\Program Files\Git\bin\bash.exe"
-            self.assertEqual(_shell_command("ls"), [r"C:\Program Files\Git\bin\bash.exe", "-lc", "ls"])
+            self.assertEqual(_shell_command("ls"), [r"C:\Program Files\Git\bin\bash.exe", "-c", "ls"])
 
     def test_the_console_encoding_does_not_kill_a_run(self):
         """A redirected Windows stdout is the ANSI code page; `→` there is a crash without this."""
@@ -393,6 +394,60 @@ class ToolsTest(unittest.TestCase):
             with open(path, "rb") as fh:
                 self.assertEqual(fh.read(), b"gamma\r\n")
 
+    def test_read_never_returns_a_trailing_carriage_return(self):
+        """`read` used to emit "beta\\r" for a CRLF file, and copying that line back failed.
+
+        The model was shown a line and then told it could not be found — the \r survived into the
+        oldText while `_normalize` folded the file's side to "\\n", so the two never met.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crlf.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"alpha\r\nbeta\r\ngamma\r\n")
+            read = create_read_tool()
+            out = read["execute"]({"path": path}, self.ctx(tmp))["content"]
+            self.assertNotIn("\r", out, "a line read back must not carry \\r")
+            self.assertIn("beta", out)
+
+            # and the far more important half: an edit with the line as shown now applies
+            edit = create_edit_tool()
+            res = edit["execute"]({"path": path, "oldText": "beta", "newText": "BETA"}, self.ctx(tmp))
+            self.assertNotIn("isError", res, res["content"])
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(), b"alpha\r\nBETA\r\ngamma\r\n", "the file's own EOL must survive")
+
+    def test_a_lone_cr_is_a_line_break_too(self):
+        """Old-Mac files use \\r alone; reading and editing them must not see one long line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cr.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"alpha\rbeta\rgamma\r")
+            read = create_read_tool()
+            self.assertIn("3\tgamma", read["execute"]({"path": path}, self.ctx(tmp))["content"])
+
+    def test_write_does_not_double_the_carriage_return(self):
+        """Windows open(...,'w') turns \\n into \\r\\n; content already holding \\r\\n became \\r\\r\\n.
+
+        Simulated rather than skipped on POSIX: the bug only exists on the platform whose newline
+        translation does it, and a test that never leaves macOS would never see it.
+        """
+        real_open = open
+
+        def windows_open(p, mode="r", *args, **kwargs):
+            if "w" in mode and "newline" not in kwargs and "b" not in mode:
+                kwargs["newline"] = "\r\n"  # what newline=None does on Windows
+            return real_open(p, mode, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "w.txt")
+            write = create_write_tool()
+            with mock.patch("builtins.open", windows_open):
+                write["execute"]({"path": path, "content": "a\r\nb\r\n"}, self.ctx(tmp))
+            with open(path, "rb") as fh:
+                data = fh.read()
+            self.assertNotIn(b"\r\r\n", data)
+            self.assertEqual(data, b"a\nb\n", "written verbatim: no translation, no doubling")
+
     def test_bash_exit_code_and_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
             bash = create_bash_tool()
@@ -424,6 +479,41 @@ class ToolsTest(unittest.TestCase):
         self.assertLess(elapsed, 5, "abort did not kill the command")
         self.assertIn("aborted by user", result["content"])
 
+    def test_a_timeout_does_not_wait_for_the_far_end_of_a_pipe(self):
+        """Measured before the fix: `sleep 37 | cat` with timeout=1 returned after 37s.
+
+        Killing only the shell left `cat` holding stdout, so the communicate() that followed
+        blocked until that child finished on its own — the agent sat there for the full 37s while
+        already reporting a 1s timeout. Killing the process group is what closes the pipe.
+        """
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bash = create_bash_tool()
+            ctx = ToolContext(cwd=tmp, abort=threading.Event())
+            started = time.monotonic()
+            result = bash["execute"]({"command": "sleep 30 | cat", "timeout": 1}, ctx)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 8, f"timeout did not close the pipe ({elapsed:.1f}s)")
+        self.assertIn("timeout", result["content"])
+
+    def test_an_abort_also_ends_the_whole_pipeline(self):
+        """Stop is wired to the same kill path, so it must not leave the pipe holding on."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bash = create_bash_tool()
+            abort = threading.Event()
+            ctx = ToolContext(cwd=tmp, abort=abort)
+            threading.Timer(0.4, abort.set).start()
+            started = time.monotonic()
+            result = bash["execute"]({"command": "sleep 30 | cat", "timeout": 60}, ctx)
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 8, f"abort did not end the pipeline ({elapsed:.1f}s)")
+        self.assertIn("aborted by user", result["content"])
+
     def test_shell_is_chosen_per_platform(self):
         """Windows has no $SHELL and no /bin/sh — picking one shell for both is the whole bug."""
         from mini_agent import tools
@@ -433,20 +523,82 @@ class ToolsTest(unittest.TestCase):
             tools.os.name = "nt"
             os.environ.pop("SHELL", None)
             os.environ["COMSPEC"] = r"C:\Windows\system32\cmd.exe"
+            for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+                os.environ.pop(var, None)  # no Git installed: cmd.exe is the right answer
             self.assertEqual(tools._shell_command("dir"), [r"C:\Windows\system32\cmd.exe", "/d", "/c", "dir"])
 
             os.environ["SHELL"] = r"C:\Program Files\Git\bin\bash.exe"
-            self.assertEqual(tools._shell_command("ls")[1], "-lc")  # Git Bash keeps POSIX flags
+            self.assertEqual(tools._shell_command("ls")[1], "-c")  # -c, not -lc: no profile
 
             tools.os.name = "posix"
             os.environ["SHELL"] = "/bin/zsh"
-            self.assertEqual(tools._shell_command("ls"), ["/bin/zsh", "-lc", "ls"])
+            self.assertEqual(tools._shell_command("ls"), ["/bin/zsh", "-c", "ls"])
             del os.environ["SHELL"]
             self.assertEqual(tools._shell_command("ls")[0], "/bin/sh")
+            self.assertEqual(tools._shell_command("ls")[1], "-c")
         finally:
             tools.os.name = real_name
             os.environ.clear()
             os.environ.update(real_env)
+
+    def test_git_bash_is_found_even_when_shell_is_unset(self):
+        """SHELL is not a Windows variable; a Git Bash install must still be used.
+
+        Started from cmd or PowerShell on a machine with Git installed, the old code saw an empty
+        SHELL and quietly fell back to cmd.exe — POSIX commands then failed for no visible reason.
+        """
+        from mini_agent import tools
+
+        real_name, real_env = tools.os.name, dict(os.environ)
+        try:
+            tools.os.name = "nt"
+            os.environ.pop("SHELL", None)
+            with tempfile.TemporaryDirectory() as tmp:
+                bash = os.path.join(tmp, "Git", "bin", "bash.exe")
+                os.makedirs(os.path.dirname(bash))
+                open(bash, "wb").close()
+                os.environ["ProgramFiles"] = tmp
+                os.environ["COMSPEC"] = r"C:\Windows\system32\cmd.exe"
+                self.assertEqual(tools._shell_command("ls"), [bash, "-c", "ls"])
+
+                # WSL's launcher is not this: a missing file must not be returned
+                os.environ["ProgramFiles"] = os.path.join(tmp, "nowhere")
+                self.assertEqual(tools._shell_command("ls")[0], r"C:\Windows\system32\cmd.exe")
+        finally:
+            tools.os.name = real_name
+            os.environ.clear()
+            os.environ.update(real_env)
+
+    def test_the_oem_codepage_is_asked_for_separately_on_windows(self):
+        """getpreferredencoding is the ANSI page; cmd.exe writes the OEM one.
+
+        Under Python's UTF-8 mode getpreferredencoding reports utf-8 no matter what the console
+        uses, so the OEM page has to be queried or a Chinese `dir` comes back as `Ŀ¼`.
+        """
+        from mini_agent import tools
+
+        real_name = tools.os.name
+        fake_kernel = type("K", (), {"GetOEMCP": staticmethod(lambda: 936)})()
+        fake_ctypes = types.SimpleNamespace(windll=types.SimpleNamespace(kernel32=fake_kernel))
+        real_ctypes = sys.modules.get("ctypes")
+        sys.modules["ctypes"] = fake_ctypes  # `import ctypes` inside the function picks this up
+        try:
+            tools.os.name = "nt"
+            self.assertEqual(tools._oem_codepage(), "cp936")
+            # cmd.exe spoke, so its OEM page wins — and it has to, because GBK "目录" is also
+            # valid UTF-8 and decodes to "Ŀ¼" without raising
+            self.assertEqual(tools._decode_output("目录".encode("gbk"), prefer_oem=True), "目录")
+            self.assertTrue(tools._is_cmd([r"C:\Windows\system32\cmd.exe", "/d", "/c", "dir"]))
+            self.assertFalse(tools._is_cmd([r"C:\Program Files\Git\bin\bash.exe", "-c", "ls"]))
+
+            tools.os.name = "posix"
+            self.assertIsNone(tools._oem_codepage(), "no OEM page off Windows")
+        finally:
+            tools.os.name = real_name
+            if real_ctypes is None:
+                sys.modules.pop("ctypes", None)
+            else:
+                sys.modules["ctypes"] = real_ctypes
 
     def test_output_decoding_survives_cmd_codepage(self):
         from mini_agent import tools

@@ -5,6 +5,7 @@ import fnmatch
 import locale
 import os
 import re
+import signal
 import subprocess
 import time
 
@@ -42,7 +43,11 @@ def _read(args: dict, ctx) -> dict:
     if os.path.isdir(path):
         return _err(f"{path} is a directory, not a file.")
     with open(path, "r", encoding="utf-8", errors="replace", newline="") as fh:
-        lines = fh.read().split("\n")
+        # Normalise CRLF before splitting, so a line read here never carries a trailing \r.
+        # Leaving it in meant the model saw "beta\r" in the output and, copying it back as
+        # oldText, could not match the file — edit reported "could not find" for text it had
+        # just been shown. A lone \r (old Mac line endings) is treated as a break too.
+        lines = fh.read().replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if lines and lines[-1] == "":
         lines.pop()  # trailing newline is not an extra line
 
@@ -88,8 +93,14 @@ def _write(args: dict, ctx) -> dict:
     path = _resolve(ctx.cwd, str(args.get("path", "")))
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     existed = os.path.exists(path)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(args["content"])
+    # newline="" — write the content byte-for-byte as given.
+    # With the default newline=None, Windows translates every "\n" to "\r\n", so content that
+    # already carried "\r\n" (what `read` used to hand the model for a CRLF file) landed on disk
+    # as "\r\r\n". Edit already wrote with newline=""; this makes both tools agree, and it stops
+    # a line ending from being rewritten just because the file was saved on another platform.
+    content = args["content"].replace("\r\n", "\n")
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(content)
     return {"content": f"{'Overwrote' if existed else 'Created'} {path}", "details": {"path": path}}
 
 
@@ -111,8 +122,15 @@ def create_write_tool() -> dict:
 
 # ---------------------------------------------------------------- edit
 def _normalize(text: str) -> tuple[str, str]:
-    eol = "\r\n" if "\r\n" in text else "\n"
-    return text.replace("\r\n", "\n"), eol
+    """Split a file into "\n"-joined text plus the EOL to restore on write.
+
+    CRLF is the common case; a lone "\r" is old-Mac and also a line break. Both are folded to
+    "\n" for matching, so an oldText copied out of `read` matches whatever the file really uses —
+    and when the two disagree in favour of the file, its own EOL wins, so an edit never silently
+    converts a whole file's line endings.
+    """
+    eol = "\r\n" if "\r\n" in text else ("\r" if "\r" in text else "\n")
+    return text.replace("\r\n", "\n").replace("\r", "\n"), eol
 
 
 def _parse_edits(args: dict) -> list[dict] | str:
@@ -190,26 +208,133 @@ def create_edit_tool() -> dict:
 
 
 # ---------------------------------------------------------------- bash
+def _git_bash() -> str:
+    """A bash on Windows that is actually a Windows program.
+
+    `SHELL` is not a Windows variable — only a Git Bash session sets it, so a server started
+    from cmd or PowerShell saw an empty value and used cmd.exe even on a machine with bash
+    installed. Look where Git puts it, and only accept a path that exists.
+
+    WSL's bash is deliberately not found here: `System32\\bash.exe` is the WSL launcher, and it
+    rewrites `C:\\...` into `/mnt/c/...`, so every workspace path the tools hand it would miss.
+    """
+    shell = os.environ.get("SHELL") or ""
+    if shell and "bash" in os.path.basename(shell).lower().split(".")[0]:
+        return shell  # the user was explicit; honour it even if it is a bare name on PATH
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"), os.environ.get("ProgramFiles(x86)")):
+        if not base:
+            continue
+        candidate = os.path.join(base, "Git", "bin", "bash.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
+
+
 def _shell_command(command: str) -> list[str]:
-    """argv that runs `command` through a shell. Windows has no $SHELL and no /bin/sh."""
+    """argv that runs `command` through a shell. Windows has no $SHELL and no /bin/sh.
+
+    `-c`, not `-lc`: a login shell sources /etc/profile and ~/.bash_profile, which prints banners
+    and can reorder PATH. That output would land in the model's tool result, and a PATH change
+    would make a command behave differently here than in the user's own terminal.
+    """
     if os.name == "nt":
-        shell = os.environ.get("SHELL") or ""
-        # Git Bash / MSYS want -lc; WSL's bash would rewrite C:\ paths, so only honour an explicit path
-        if shell and "bash" in os.path.basename(shell).lower():
-            return [shell, "-lc", command]
+        shell = _git_bash()
+        if shell:
+            return [shell, "-c", command]
         # /d skips AutoRun registry scripts — without it a machine can inject commands into every call
         return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", command]
-    return [os.environ.get("SHELL") or "/bin/sh", "-lc", command]
+    return [os.environ.get("SHELL") or "/bin/sh", "-c", command]
 
 
-def _decode_output(raw: bytes) -> str:
-    """cmd.exe speaks the OEM codepage, most tools speak UTF-8; take whichever decodes."""
-    for encoding in ("utf-8", locale.getpreferredencoding(False)):
+def _oem_codepage() -> str | None:
+    """The console (OEM) code page, which is not what locale.getpreferredencoding returns.
+
+    Those are two different numbers on Windows: ANSI 1252 / OEM 437 in English, and both 936 on
+    Chinese — which is why this broke silently for some users and not others. Under Python's
+    UTF-8 mode getpreferredencoding reports utf-8 regardless, so the OEM page has to be asked for.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        return f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+def _decode_output(raw: bytes, prefer_oem: bool = False) -> str:
+    """Decode a command's merged output, trying the likely encoding first.
+
+    The ordering is not cosmetic. GBK is *not* distinguishable from UTF-8 by validity alone:
+    「目录」 in cp936 is `C4 BF C2 BC`, which is also a perfectly legal UTF-8 sequence and
+    decodes to `Ŀ¼` without any error. So "try UTF-8, fall back on failure" silently produces
+    mojibake for exactly the case this is meant to fix — a Chinese Windows `dir`.
+
+    Which one to trust first therefore depends on who wrote the bytes:
+      * cmd.exe builtins (`dir`, `ver`, its error messages) speak the OEM page;
+      * bash, git, python, node and ripgrep all write UTF-8.
+    The shell we picked decides, so callers pass `prefer_oem` for cmd.exe.
+    """
+    if not raw:
+        return ""
+    if raw.isascii():
+        return raw.decode("ascii")  # identical under every candidate; skip the guessing
+    oem = _oem_codepage()
+    preferred = [oem, "utf-8"] if prefer_oem else ["utf-8", oem]
+    fallbacks = [locale.getpreferredencoding(False), "cp437", "latin-1"]
+    for encoding in [*preferred, *fallbacks]:
+        if not encoding:
+            continue
         try:
             return raw.decode(encoding)
         except (UnicodeDecodeError, LookupError):
             continue
+    # latin-1 decodes any byte, so this is unreachable in practice — but never raise from a tool
     return raw.decode("utf-8", "replace")
+
+
+def _is_cmd(argv: list[str]) -> bool:
+    """True when the command ran through cmd.exe, whose builtins write the OEM code page.
+
+    Split on both separators rather than using os.path.basename: on a Windows argv seen from a
+    POSIX test host, a backslash is not a separator and the whole path would come back.
+    """
+    if not argv:
+        return False
+    name = re.split(r"[\\/]", str(argv[0]))[-1].lower()
+    return name in ("cmd.exe", "cmd")
+
+
+def _kill_tree(proc: "subprocess.Popen") -> None:
+    """Kill the shell *and* everything it started.
+
+    `proc.kill()` alone was not enough, and the symptom was worse than a leaked process: a shell
+    killed mid-pipeline leaves the far end of the pipe (`sleep 5 | cat` — the `cat`) holding
+    stdout, so the `communicate()` that followed blocked until that child finished on its own. A
+    command with `timeout=1` was measured taking 37s, and the agent was stuck for all of it.
+
+    POSIX: the child was started in its own session, so the whole group goes at once.
+    Windows: TerminateProcess only ends that one handle and there are no process groups, so
+    `taskkill /T` walks the parent-child chain instead.
+    """
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=10)
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass  # fall through to the direct kill; a partial kill beats none
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def _bash(args: dict, ctx) -> dict:
@@ -224,6 +349,9 @@ def _bash(args: dict, ctx) -> dict:
     timeout = max(1, int(args.get("timeout") or 120))
     argv = _shell_command(command)
 
+    # start_new_session puts the child in its own process group, which is what makes a
+    # group-wide kill possible below. On Windows it is a no-op; taskkill handles that side.
+    extra = {} if os.name == "nt" else {"start_new_session": True}
     try:
         proc = subprocess.Popen(
             argv,
@@ -232,25 +360,41 @@ def _bash(args: dict, ctx) -> dict:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            **extra,
         )
     except OSError as err:
         return _err(f"Failed to start command: {err}")
 
     note = ""
     deadline = time.monotonic() + timeout
+    killed = False
     while proc.poll() is None:
         if ctx.abort.is_set():
-            proc.kill()
+            _kill_tree(proc)
             note = "\n[killed: aborted by user]"
+            killed = True
             break
         if time.monotonic() > deadline:
-            proc.kill()
+            _kill_tree(proc)
             note = f"\n[killed after {timeout}s timeout]"
+            killed = True
             break
         time.sleep(0.05)
-    out, _ = proc.communicate()
 
-    text = _decode_output(out)
+    # Backstop, not the main path: after a kill the pipe should close at once, but if a
+    # grandchild escaped the kill (a detached service, say) it can still hold stdout open, and
+    # without a bound here that turns into the same hang this function exists to prevent.
+    try:
+        out, _ = proc.communicate(timeout=5 if killed else None)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            out = b""
+            note += "\n[output pipe stayed open after the kill — it may belong to a detached child]"
+
+    text = _decode_output(out, prefer_oem=_is_cmd(argv))
     if len(text.encode("utf-8")) > MAX_OUTPUT:
         text = text.encode("utf-8")[:MAX_OUTPUT].decode("utf-8", "replace")
         note += f"\n[output truncated at {MAX_OUTPUT // 1024}KB]"
@@ -266,8 +410,11 @@ def create_bash_tool() -> dict:
     return {
         "name": "bash",
         "description": (
-            f"Execute a shell command and return combined stdout/stderr plus the exit code. Runs through the user's "
-            f"$SHELL on POSIX and cmd.exe on Windows, so keep commands to portable syntax (|, &&, >, cd). "
+            f"Execute a shell command and return combined stdout/stderr plus the exit code. "
+            f"On POSIX it runs through $SHELL (or /bin/sh); on Windows through Git Bash if one is "
+            f"installed, otherwise cmd.exe. Keep commands portable: pipes, &&, > and cd work "
+            f"everywhere, but under cmd.exe there is no ls/grep/rm and no $VAR (use %VAR%). "
+            f"cd applies to this call only — each command starts in the workspace root. "
             f"Output is truncated at {MAX_OUTPUT // 1024}KB. Not interactive — prefer non-interactive flags."
         ),
         "parameters": {
