@@ -190,6 +190,65 @@ class WindowsCompatTest(unittest.TestCase):
         decoded = b"\xef\xbb\xbf" + "C:\\Users\\me\\Desktop".encode("utf-8")
         self.assertFalse(decoded.decode("utf-8-sig").startswith("\ufeff"))
 
+    def test_the_chooser_dialog_is_shown_on_a_topmost_owner(self):
+        """A dialog with no owner lands wherever the z-order happens to put it.
+
+        The server is a background process, so Windows will not let it claim the foreground;
+        the report was a dialog that sometimes opened behind the browser. An invisible TopMost
+        owner is what makes it deterministic — and TopMost has to be on the owner, setting it
+        on the FolderBrowserDialog itself does nothing.
+        """
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            seen["script"] = argv[-1]
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch("mini_agent.web.os.name", "nt"), \
+             mock.patch("mini_agent.web.sys.platform", "win32"), \
+             mock.patch("mini_agent.web.subprocess.run", fake_run):
+            web._pick_folder()
+
+        script = seen["script"]
+        self.assertIn("$o.TopMost = $true", script, "the owner must be topmost")
+        self.assertIn("$d.ShowDialog($o)", script, "the dialog must be shown on that owner")
+        self.assertNotIn("$d.ShowDialog()", script, "an ownerless dialog is the bug")
+        self.assertIn("$o.Opacity = 0", script, "the owner itself must stay invisible")
+        self.assertIn("$o.Close()", script)
+        # a console flashing on every click is the other half of the same complaint
+        self.assertEqual(seen["argv"][2:4], ["-Sta", "-WindowStyle"])
+
+    def test_a_non_ascii_chooser_output_is_an_error_the_page_can_read(self):
+        """validate=True raises plain ValueError on non-ASCII, not binascii.Error.
+
+        Caught as a RuntimeError it becomes a 501 with a message; uncaught it escaped the
+        handler as a 500 with no JSON body, so the page showed nothing at all.
+        """
+        def fake_run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, "\ufeffQzpcVXNlcnM=", "")
+
+        with mock.patch("mini_agent.web.os.name", "nt"), \
+             mock.patch("mini_agent.web.sys.platform", "win32"), \
+             mock.patch("mini_agent.web.subprocess.run", fake_run):
+            with self.assertRaises(RuntimeError):
+                web._pick_folder()
+
+    def test_a_workspace_path_with_a_leading_bom_still_resolves(self):
+        """The BOM is gone from the chooser, but a path pasted from a UTF-8 file keeps it.
+
+        U+FEFF is not whitespace, so the strip() in _load_workspace cannot remove it, and
+        isdir("\ufeff/tmp/x") is False — this is the "Not a directory" complaint arriving
+        through the text box instead of the dialog.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            before = web._workspace
+            try:
+                self.assertEqual(web._load_workspace("\ufeff" + tmp), os.path.abspath(tmp))
+                self.assertEqual(web._load_workspace("\ufeff  " + tmp + "  "), os.path.abspath(tmp))
+            finally:
+                web._workspace = before  # it is process-wide; do not leak it into other tests
+
     def test_a_transcript_line_written_on_windows_still_parses(self):
         """Text mode writes \r\n on Windows; the scanner reads bytes and splits on \n."""
         with tempfile.TemporaryDirectory() as tmp:

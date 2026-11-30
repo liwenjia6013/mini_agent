@@ -29,7 +29,7 @@ python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
 python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
-python3 tests/test_mini_agent.py               # 21 checks, no API key needed
+python3 tests/test_mini_agent.py               # 24 checks, no API key needed
 python3 tests/test_web.py                      # 28 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
 ```
 
@@ -114,7 +114,8 @@ so the server and the tools run under `py -3 -m mini_agent.web`. What is Windows
 | redirected stdout | `errors="replace"` at startup, or the CLI's own `→`/`←` would raise `UnicodeEncodeError` under a pipe |
 | globs | `src/**/*.ts` normalises `\` to `/`, since `ntpath.relpath` returns backslashes |
 | workspace compare | `os.path.normcase`, so `C:\Proj` and `c:/proj` are the same scope |
-| folder chooser | PowerShell `FolderBrowserDialog`, run with `-Sta`; the path comes back **base64** so neither the console code page nor a byte-order mark can corrupt it |
+| folder chooser | PowerShell `FolderBrowserDialog` on an invisible **TopMost owner form**, run with `-Sta -WindowStyle Hidden`; the path comes back **base64** so neither the console code page nor a byte-order mark can corrupt it |
+| workspace path | a leading `\ufeff` is dropped before the `isdir` check — `strip()` does not remove it, and it turns a real directory into "Not a directory" |
 | transcripts | written in text mode (`\r\n`) and read back as bytes — both sides tolerate it |
 
 `[Text.Encoding]::UTF8` writes a BOM. If the chooser passed the path through a UTF-8 file, the
@@ -122,8 +123,19 @@ three bytes landed inside the path, and because U+FEFF is not whitespace `strip(
 the folder was picked correctly and still came back as **Not a directory**. Base64 removes both
 that and the code page from the picture, since it is pure ASCII.
 
+The dialog gets a `TopMost` owner because it has to. `ShowDialog()` with no owner is placed
+wherever Windows puts a window belonging to a process with no visible foreground window — and a
+background HTTP server cannot claim the foreground, so the dialog sometimes opened **behind the
+browser**. `TopMost` only carries through `ShowDialog($owner)`; setting it on the
+`FolderBrowserDialog` itself does nothing.
+
+`base64.b64decode(validate=True)` raises plain `ValueError` on a non-ASCII character (its
+`.encode("ascii")` fails), not `binascii.Error`, so that is caught too — uncaught, it escaped
+`/api/workspace/pick` as a 500 with no JSON body and the page showed nothing.
+
 Not verified on a Windows machine: the PowerShell branch and `cmd.exe` are covered by tests that
-feed the values Windows would produce, not by running there. Mode bits (`0600`) are a no-op on
+feed the values Windows would produce, not by running there — in particular the z-order fix is a
+claim about Win32 behaviour that no test here can observe. Mode bits (`0600`) are a no-op on
 Windows, so the tests skip that assertion there and the file is only as private as the user's ACLs.
 
 Custom tools are plain dicts (`name` / `description` / `parameters` / `execute(args, ctx)`);

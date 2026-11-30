@@ -781,15 +781,31 @@ def _pick_folder() -> str:
         # which is not whitespace — it survives .strip(), so isdir("\ufeffC:\\...") was False and
         # every folder picked from the dialog came back as "Not a directory".
         # -Sta: FolderBrowserDialog is COM and PowerShell 5.1 hosts it more reliably in a STA.
+        #
+        # The dialog is shown on an invisible TopMost owner form. Without an owner it lands on
+        # the z-order Windows happens to pick for a process that has no visible window — and
+        # this process is a background server, so it cannot claim the foreground either. The
+        # report was "sometimes the dialog opens behind the browser"; the owner makes it
+        # deterministic, and TopMost on the owner is what carries it (setting it on the
+        # dialog alone does nothing). -WindowStyle Hidden keeps the console from flashing.
         script = (
             "Add-Type -AssemblyName System.Windows.Forms;"
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
             "$d.Description = 'Choose a workspace';"
             "$d.ShowNewFolderButton = $true;"
-            "if ($d.ShowDialog() -eq 'OK') {"
+            "$o = New-Object System.Windows.Forms.Form;"
+            "$o.TopMost = $true;"
+            "$o.ShowInTaskbar = $false;"
+            "$o.FormBorderStyle = 'None';"
+            "$o.Opacity = 0;"
+            "$o.StartPosition = 'CenterScreen';"
+            "$o.Show();"
+            "$r = $d.ShowDialog($o);"
+            "$o.Close();"
+            "if ($r -eq 'OK') {"
             " [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) }"
         )
-        proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-Command", script],
+        proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", script],
                               capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
@@ -798,7 +814,10 @@ def _pick_folder() -> str:
             return ""
         try:
             return base64.b64decode(encoded, validate=True).decode("utf-8").strip()
-        except (binascii.Error, UnicodeDecodeError) as err:
+        except (binascii.Error, UnicodeDecodeError, ValueError) as err:
+            # ValueError, not binascii.Error: with validate=True, a non-ASCII character in
+            # stdout raises plain ValueError (its .encode("ascii") fails) — an uncaught one
+            # escaped /api/workspace/pick as a 500 with no JSON body for the page to show.
             raise RuntimeError(f"unreadable path from the folder chooser: {err}") from None
 
     # ponytail: GTK/Qt desktops only — no chooser on a bare server, which is where nobody is
@@ -819,7 +838,11 @@ def _load_workspace(path: str) -> str:
     Tools already accept absolute paths, so allowing an arbitrary directory here widens
     nothing — it just decides which one a new chat starts in.
     """
-    raw = str(path or "").strip()
+    # A byte-order mark never belongs in a path, but it does arrive in them: PowerShell's
+    # [Text.Encoding]::UTF8 prefixes one when it writes a file, and a path pasted out of such
+    # a file keeps it. U+FEFF is not whitespace, so strip() below will not remove it, and
+    # isdir("\ufeffC:\\...") is False — the folder exists and still reads as "Not a directory".
+    raw = str(path or "").lstrip("\ufeff").strip()
     if not raw:
         # os.path.abspath("") is the server's own cwd, so an empty box would silently land
         # somewhere plausible instead of saying it was empty
