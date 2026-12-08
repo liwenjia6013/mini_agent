@@ -48,11 +48,6 @@ def tolerate_console_encoding() -> None:
                 pass
 
 
-# ponytail: a character budget, not a token count — a real tokenizer is a dependency, and this
-# only has to be roughly right. ~4 chars/token puts this near a 64k window's worth of history.
-MAX_CONTEXT_CHARS = 200_000  # legacy single-level budget; run() now uses the token pipeline below
-
-
 # ------------------------------------------------------- multi-level compression
 # stdlib has no tokenizer, so tokens are estimated from characters:
 # CJK ≈ 1.5 chars/token, non-CJK ≈ 4 chars/token.
@@ -177,40 +172,6 @@ class Agent:
 
     def history(self) -> list[dict]:
         return self.messages
-
-    def _trim_context(self) -> int:
-        """Drop the oldest exchanges once the context outgrows the model's window.
-
-        A chat that passes the window is not self-healing: the session transcript persists, so
-        every reopen replays the same history and every request fails the same way. Keeping the
-        newest turns is what makes the failure recoverable.
-
-        Returns how many messages were dropped (0 when nothing was over budget).
-        """
-        if len(self.messages) <= 2:
-            return 0
-        sizes = [len(json.dumps(m)) for m in self.messages]
-        if sum(sizes) <= MAX_CONTEXT_CHARS:
-            return 0
-
-        # walk from the newest backwards until the budget is spent, always keeping the system
-        # prompt — losing it would change the agent's behaviour rather than just its memory
-        used = sizes[0]
-        cut = len(self.messages)
-        while cut > 1 and used + sizes[cut - 1] <= MAX_CONTEXT_CHARS:
-            cut -= 1
-            used += sizes[cut]
-        # a kept suffix must not start with tool results: their assistant/tool_calls parent is
-        # gone and every OpenAI-compatible API rejects an orphaned tool message
-        while cut < len(self.messages) and self.messages[cut].get("role") == "tool":
-            cut += 1
-        if cut >= len(self.messages) and len(self.messages) > 1:
-            cut = len(self.messages) - 1  # never trim everything: keep the newest message
-        dropped = cut - 1
-        if dropped <= 0:
-            return 0
-        self.messages = self.messages[:1] + self.messages[cut:]
-        return dropped
 
     # ------------------------------------------------------------ multi-level compression
     def _align_back(self, cut: int) -> int:
