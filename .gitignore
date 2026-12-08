@@ -2,3 +2,8 @@ __pycache__/
 *.py[cod]
 .DS_Store
 .idea/
+
+# PyInstaller build output
+build/
+dist/
+.build-venv/

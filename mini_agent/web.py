@@ -35,7 +35,12 @@ from . import skills as skills_mod
 
 __all__ = ["Session", "serve", "main"]
 
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+# A frozen (PyInstaller single-file) build bundles the static assets into the
+# binary; PyInstaller extracts them to sys._MEIPASS at runtime, so the web/ dir
+# must come from there instead of the on-disk source tree.
+WEB_DIR = os.path.join(sys._MEIPASS, "web") if getattr(sys, "frozen", False) else os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "web"
+)
 STATIC = {"/": "index.html", "/index.html": "index.html", "/app.css": "app.css", "/app.js": "app.js"}
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
