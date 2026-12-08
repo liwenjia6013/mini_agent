@@ -323,6 +323,11 @@ function handleEvent(ev) {
     case "tool_end": view.current().toolEnd(ev); break;
     case "error": view.current().error(ev.message); break;
     case "context_trimmed": note(`[dropped ${ev.dropped} earlier messages to fit the context window]`); break;
+    case "context_usage": setContextMeter(ev.current_tokens, ev.window_tokens); break;
+    case "context_compressed":
+      setContextMeter(ev.after_tokens, ctxWindow);
+      note(compressionNote(ev));
+      break;
     case "agent_end":
       view.current().endThinking();
       view.reset();
@@ -490,6 +495,9 @@ async function openSession(id) {
   chat.textContent = "";
   $("title").textContent = data.session.title;
   localStorage.setItem("mini-agent-session", id);
+  const ctx = data.session && data.session.context;
+  if (ctx) setContextMeter(ctx.current_tokens, ctx.window_tokens);
+  else setContextMeter(null, null);
   renderSessions(state.sessions.map((s) => (s.id === id ? data.session : s)));
 
   // Only the tail was sent. The rest is one click away rather than a second of blocking render.
@@ -671,6 +679,7 @@ const settingsFields = {
   max_tokens: "setMaxTokens",
   max_turns: "setMaxTurns",
   system_prompt: "setSystemPrompt",
+  context_window: "setContextWindow",
 };
 
 const TOOL_DESC = {
@@ -722,6 +731,7 @@ function fillSettings(s) {
     $(id).value = s[key] === null || s[key] === undefined ? "" : s[key];
   }
   $("setAskShell").checked = !!s.ask_shell;
+  $("setSummarize").checked = !!s.summarize;
   $("setApiKey").value = "";
   $("setApiKey").placeholder = s.hasKey ? `saved ${s.keyHint} — type to replace` : "sk-…";
   $("keyState").textContent = s.hasKey ? s.keyHint : "not set";
@@ -752,6 +762,7 @@ function settingsBody() {
   const body = {};
   for (const [key, id] of Object.entries(settingsFields)) body[key] = $(id).value;
   body.ask_shell = $("setAskShell").checked;
+  body.summarize = $("setSummarize").checked;
   body.tools = [...$("setTools").querySelectorAll("label")]
     .filter((label) => label.querySelector("input").checked)
     .map((label) => label.querySelector("b").textContent);
@@ -766,6 +777,7 @@ async function saveSettings() {
   try {
     const data = await api("/api/settings", settingsBody());
     fillSettings(data.settings);
+    if (data.settings && data.settings.context_window != null) setContextMeter(ctxCurrent, data.settings.context_window);
     await refreshState();
     setNote("saved · applies to this chat and every new one", "ok");
   } catch (err) {
@@ -1041,6 +1053,55 @@ function wireSkills() {
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
     if (f) uploadSkill(f, false);
   });
+}
+
+/* ------------------------------------------------------- context compression */
+
+let ctxCurrent = null;
+let ctxWindow = null;
+
+function fmtTokens(n) {
+  if (n == null || Number.isNaN(n)) return "";
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1000000) {
+    const v = n / 1000;
+    return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return `${(n / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
+function setContextMeter(current, window) {
+  if (current != null) ctxCurrent = current;
+  if (window != null) ctxWindow = window;
+  const meter = $("ctxMeter");
+  if (current == null || !window || !state.id) {
+    meter.hidden = true;
+    return;
+  }
+  const percent = Math.min(100, Math.max(0, (current / window) * 100));
+  const level = percent < 60 ? "low" : percent < 80 ? "mid" : "high";
+  let pct;
+  if (percent <= 0) pct = "0%";
+  else if (percent < 1) pct = "<1%";
+  else pct = `${Math.round(percent)}%`;
+  meter.hidden = false;
+  meter.dataset.level = level;
+  $("ctxFill").style.width = `${percent}%`;
+  $("ctxText").textContent = `${pct} · ${fmtTokens(current)}/${fmtTokens(window)}`;
+  meter.title = `上下文占用 ${current} / ${window} tokens`;
+}
+
+function compressionNote(ev) {
+  const freed = fmtTokens(ev.freed_tokens);
+  const before = fmtTokens(ev.before_tokens);
+  const after = fmtTokens(ev.after_tokens);
+  const levels = ev.levels || [];
+  const has1 = levels.includes(1);
+  const has2 = levels.includes(2);
+  const range = `释放 ${freed} tokens（${before} → ${after}）`;
+  if (has1 && !has2) return `[工具输出已截断，${range}]`;
+  const how = has1 && has2 ? `工具截断 + ${ev.summarized ? "摘要" : "折叠"}` : ev.summarized ? "LLM 摘要" : "确定性折叠";
+  return `[上下文已压缩：${how}，${range}]`;
 }
 
 /* ----------------------------------------------------------------------- ui */

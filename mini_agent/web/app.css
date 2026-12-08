@@ -17,6 +17,7 @@
   --code-bg: #f6f7f9;
   --verb: #15803d;
   --danger: #b42318;
+  --warn: #b54708;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .04);
   --chat-max: 820px;
   --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -40,6 +41,7 @@
   --code-bg: #1f1f1f;
   --verb: #6ee7a8;
   --danger: #fca5a5;
+  --warn: #fbbf24;
   --shadow: none;
 }
 
@@ -533,3 +535,27 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .skill-note[hidden] { display: none; }
 .skill-note.ok { color: var(--verb); }
 .skill-note.bad { color: var(--danger); }
+
+/* ------------------------------------------------------- context meter */
+.ctxmeter {
+  margin-left: auto; display: flex; align-items: center; gap: 6px;
+  font: 11px/1.5 var(--mono); color: var(--verb); white-space: nowrap;
+}
+.ctxmeter[hidden] { display: none; }
+.ctx-bar {
+  width: 72px; height: 4px; border-radius: 999px;
+  background: var(--bg-hover); border: 1px solid var(--border);
+  overflow: hidden; flex: 0 0 auto;
+}
+.ctx-fill {
+  display: block; height: 100%; width: 0;
+  background: var(--verb); border-radius: 999px;
+  transition: width .2s ease, background .2s ease;
+}
+.ctxmeter[data-level="mid"] { color: var(--warn); }
+.ctxmeter[data-level="mid"] .ctx-fill { background: var(--warn); }
+.ctxmeter[data-level="high"] { color: var(--danger); }
+.ctxmeter[data-level="high"] .ctx-fill { background: var(--danger); }
+
+/* summarize checkbox hint */
+.check em { font: 400 11px/1.5 var(--ui); font-style: normal; color: var(--text-dim); }

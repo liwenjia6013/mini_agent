@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Iterator
 
-__all__ = ["normalize_base_url", "stream_chat", "build_tool_spec"]
+__all__ = ["normalize_base_url", "stream_chat", "build_tool_spec", "chat_once"]
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -130,3 +130,56 @@ def stream_chat(
             },
         }
     yield {"type": "done", "finish_reason": finish_reason}
+
+
+def chat_once(
+    config: dict,
+    messages: list[dict],
+    max_tokens: int = 1024,
+    abort: threading.Event | None = None,
+) -> str:
+    """Non-streaming /chat/completions call; returns the assistant text.
+
+    Used by context compression's rolling summary. Raises on failure (the caller
+    falls back to deterministic folding); silent empty string on abort.
+    """
+    api_key = config.get("api_key")
+    if not api_key:
+        raise RuntimeError("Missing API key. Set OPENAI_API_KEY (or LLM_API_KEY).")
+    if abort is not None and abort.is_set():
+        return ""
+
+    body: dict = {"model": config.get("model") or "gpt-4o-mini", "messages": messages, "stream": False}
+    if isinstance(config.get("temperature"), (int, float)):
+        body["temperature"] = config["temperature"]
+    if isinstance(max_tokens, int):
+        body["max_tokens"] = max_tokens
+
+    req = urllib.request.Request(
+        normalize_base_url(config.get("base_url", "")),
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=config.get("timeout") or 600)
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")[:800]
+        raise RuntimeError(f"LLM request failed: HTTP {err.code} {err.reason} — {detail}")
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"LLM request failed: {err.reason}")
+
+    try:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    finally:
+        resp.close()
+
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    return message.get("content") or ""

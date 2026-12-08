@@ -33,7 +33,6 @@ from mini_agent import (  # noqa: E402
 )
 from mini_agent import web  # noqa: E402
 from mini_agent.tools import _matches_glob, _shell_command  # noqa: E402
-from mini_agent.core import MAX_CONTEXT_CHARS  # noqa: E402
 
 
 def _sse(chunks: list[dict]) -> bytes:
@@ -265,25 +264,29 @@ class WindowsCompatTest(unittest.TestCase):
 
 
 class LoopTest(unittest.TestCase):
-    def test_a_context_that_outgrows_the_window_is_trimmed(self):
+    def test_a_context_that_outgrows_the_window_is_compressed(self):
         """Sessions persist, so an over-long history must heal itself or the chat is bricked."""
         agent = Agent(model={"base_url": "http://127.0.0.1:1", "api_key": "k", "model": "m"})
-        big = "x" * 20_000
-        for _ in range(40):  # ~800k chars, well past the budget
+        agent.context_window = 8192  # WINDOW_MIN: small so a few big turns overrun the budget
+        big = "x" * 1000
+        for _ in range(20):
             agent.messages.append({"role": "user", "content": big})
             agent.messages.append({"role": "assistant", "content": big})
 
-        dropped = agent._trim_context()
-        self.assertGreater(dropped, 0)
-        self.assertLessEqual(sum(len(json.dumps(m)) for m in agent.messages), MAX_CONTEXT_CHARS)
+        event = agent._compress_context()
+        self.assertIsNotNone(event, "over-budget context must compress")
+        self.assertEqual(event["type"], "context_compressed")
+        self.assertGreater(event["freed_tokens"], 0)
+        self.assertLess(event["after_tokens"], event["before_tokens"])
         self.assertEqual(agent.messages[0]["role"], "system", "the system prompt must survive")
         self.assertEqual(agent.history()[-1]["content"], big, "the newest message must survive")
 
-    def test_trimming_never_leaves_an_orphaned_tool_result(self):
+    def test_compression_never_leaves_an_orphaned_tool_result(self):
         """A kept suffix starting with a tool message is rejected by every OpenAI-style API."""
         agent = Agent(model={"base_url": "http://127.0.0.1:1", "api_key": "k", "model": "m"})
-        big = "x" * 20_000
-        for i in range(20):
+        agent.context_window = 8192
+        big = "x" * 1000
+        for i in range(10):
             agent.messages.append({"role": "user", "content": big})
             # an assistant tool_call immediately followed by its result — an inseparable pair
             agent.messages.append({"role": "assistant", "content": None,
@@ -292,15 +295,20 @@ class LoopTest(unittest.TestCase):
             agent.messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": big})
             agent.messages.append({"role": "assistant", "content": big})
 
-        agent._trim_context()
-        self.assertNotEqual(agent.messages[1]["role"], "tool", "orphaned tool result at the boundary")
+        agent._compress_context()
+        # every surviving tool result must sit directly after its assistant tool_calls parent
+        for idx, m in enumerate(agent.messages[1:], start=1):
+            if m.get("role") == "tool":
+                parent = agent.messages[idx - 1]
+                self.assertEqual(parent.get("role"), "assistant", "orphaned tool result at the boundary")
+                self.assertIn("tool_calls", parent, "orphaned tool result: parent has no tool_calls")
 
-    def test_trimming_keeps_a_small_context_untouched(self):
+    def test_compression_keeps_a_small_context_untouched(self):
         agent = Agent(model={"base_url": "http://127.0.0.1:1", "api_key": "k", "model": "m"})
         agent.messages.append({"role": "user", "content": "hi"})
         agent.messages.append({"role": "assistant", "content": "hello"})
         before = list(agent.messages)
-        self.assertEqual(agent._trim_context(), 0)
+        self.assertIsNone(agent._compress_context())
         self.assertEqual(agent.messages, before)
 
     def test_tool_call_round_trip(self):

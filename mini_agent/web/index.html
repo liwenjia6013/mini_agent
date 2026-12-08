@@ -62,6 +62,10 @@
         <span id="status">ready</span>
         <span class="dot">·</span>
         <span id="cwd">—</span>
+        <div class="ctxmeter" id="ctxMeter" hidden>
+          <span class="ctx-bar"><span class="ctx-fill" id="ctxFill"></span></span>
+          <span class="ctx-text" id="ctxText"></span>
+        </div>
       </div>
     </div>
   </main>
@@ -110,6 +114,10 @@
           <span>Max turns <em>tool loops per prompt</em></span>
           <input id="setMaxTurns" type="number" min="1" max="200">
         </label>
+        <label class="field narrow">
+          <span>Context window <em>tokens · 8192–262144，默认 65536</em></span>
+          <input id="setContextWindow" type="number" min="8192" max="262144" step="1024" placeholder="65536">
+        </label>
         <div class="field">
           <span>Tools <em>offered to the model</em></span>
           <div class="tools" id="setTools"></div>
@@ -117,6 +125,10 @@
         <label class="check">
           <input type="checkbox" id="setAskShell">
           <span>Ask before running a shell command</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="setSummarize">
+          <span>摘要压缩 <em>需 API key，无 key 自动折叠</em></span>
         </label>
         <div class="field">
           <span>System prompt <button class="linkish" id="resetPrompt" type="button">reset to default</button></span>

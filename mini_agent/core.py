@@ -4,8 +4,10 @@ execute tools -> append results -> repeat until the model stops asking for tools
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
@@ -48,7 +50,87 @@ def tolerate_console_encoding() -> None:
 
 # ponytail: a character budget, not a token count — a real tokenizer is a dependency, and this
 # only has to be roughly right. ~4 chars/token puts this near a 64k window's worth of history.
-MAX_CONTEXT_CHARS = 200_000
+MAX_CONTEXT_CHARS = 200_000  # legacy single-level budget; run() now uses the token pipeline below
+
+
+# ------------------------------------------------------- multi-level compression
+# stdlib has no tokenizer, so tokens are estimated from characters:
+# CJK ≈ 1.5 chars/token, non-CJK ≈ 4 chars/token.
+WINDOW_DEFAULT = 65536
+WINDOW_MIN = 8192
+WINDOW_MAX = 262144
+TRIGGER_RATIO = 0.80
+TARGET_RATIO = 0.50
+L0_RATIO = 0.50  # newest: kept verbatim
+L1_RATIO = 0.30  # next: oversized tool results truncated
+# L2 = the oldest ~20%: summarised (LLM) or folded (deterministic)
+L1_TRIGGER_TOKENS = 2048  # truncate a tool result larger than this
+L1_HEAD_TOKENS = 1024
+L1_TAIL_TOKENS = 1024
+SUMMARY_MAX_TOKENS = 1024
+
+_HEADER_TRUNCATED = "…[工具输出已截断：省略约 {n} tokens]…"
+_HEADER_SUMMARY = "[更早对话摘要]\n"
+_HEADER_FOLDED = "[更早的对话已压缩]"
+
+
+def _is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x4E00 <= o <= 0x9FFF      # CJK Unified Ideographs
+        or 0x3400 <= o <= 0x4DBF   # CJK Extension A
+        or 0xF900 <= o <= 0xFAFF   # CJK Compatibility Ideographs
+        or 0x3040 <= o <= 0x30FF   # Hiragana + Katakana
+        or 0xAC00 <= o <= 0xD7AF   # Hangul Syllables
+        or 0x3000 <= o <= 0x303F   # CJK punctuation
+        or 0xFF00 <= o <= 0xFFEF   # fullwidth forms / punctuation
+    )
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token count: CJK chars / 1.5 + non-CJK chars / 4, rounded up."""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if _is_cjk(ch))
+    other = len(text) - cjk
+    return math.ceil(cjk / 1.5 + other / 4.0)
+
+
+def estimate_messages_tokens(messages: list[dict]) -> int:
+    # ensure_ascii=False keeps CJK as-is; the default \uXXXX escape would be miscounted.
+    return sum(estimate_tokens(json.dumps(m, ensure_ascii=False)) for m in messages)
+
+
+def truncate_head(text: str, budget: int) -> str:
+    """Longest prefix whose token estimate ≤ budget."""
+    if budget <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[:mid]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+
+def truncate_tail(text: str, budget: int) -> str:
+    """Longest suffix whose token estimate ≤ budget."""
+    if budget <= 0 or not text:
+        return ""
+    if estimate_tokens(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_tokens(text[len(text) - mid :]) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[len(text) - lo :]
 
 
 @dataclass
@@ -67,6 +149,8 @@ class Agent:
     max_turns: int = 40
     cwd: str = "."
     approve: Callable[[str, dict], bool] | None = None
+    context_window: int = WINDOW_DEFAULT
+    summarize: bool = False
     messages: list[dict] = field(default_factory=list)
     _by_name: dict[str, dict] = field(default_factory=dict, repr=False)
     _abort: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -128,6 +212,155 @@ class Agent:
         self.messages = self.messages[:1] + self.messages[cut:]
         return dropped
 
+    # ------------------------------------------------------------ multi-level compression
+    def _align_back(self, cut: int) -> int:
+        """Move a zone boundary back to the nearest `user` message, so a turn is never split."""
+        while cut > 1 and self.messages[cut].get("role") != "user":
+            cut -= 1
+        return cut
+
+    def _l1_truncate(self, message: dict) -> tuple[dict, bool]:
+        """Truncate an oversized tool result to head + marker + tail. Returns (msg, changed)."""
+        if message.get("role") != "tool":
+            return message, False
+        content = message.get("content")
+        if not isinstance(content, str):
+            return message, False
+        total = estimate_tokens(content)
+        if total <= L1_TRIGGER_TOKENS:
+            return message, False
+        head = truncate_head(content, L1_HEAD_TOKENS)
+        tail = truncate_tail(content, L1_TAIL_TOKENS)
+        omitted = max(0, total - estimate_tokens(head) - estimate_tokens(tail))
+        new_message = dict(message)
+        new_message["content"] = f"{head}\n{_HEADER_TRUNCATED.format(n=omitted)}\n{tail}"
+        return new_message, True
+
+    def _truncate_largest(self) -> bool:
+        """Fallback: cut the single largest message (except system) down to head+tail."""
+        best_idx, best_size = None, -1
+        for i in range(1, len(self.messages)):
+            content = self.messages[i].get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            size = estimate_tokens(content)
+            if size > best_size:
+                best_idx, best_size = i, size
+        if best_idx is None or best_size <= L1_TRIGGER_TOKENS:
+            return False
+        head = truncate_head(self.messages[best_idx]["content"], L1_HEAD_TOKENS)
+        tail = truncate_tail(self.messages[best_idx]["content"], L1_TAIL_TOKENS)
+        omitted = max(0, best_size - estimate_tokens(head) - estimate_tokens(tail))
+        self.messages[best_idx]["content"] = f"{head}\n{_HEADER_TRUNCATED.format(n=omitted)}\n{tail}"
+        return True
+
+    def _summarize(self, l2_messages: list[dict]) -> str:
+        """Rolling LLM summary of the oldest zone; any failure falls back to deterministic fold."""
+        try:
+            from .llm import chat_once
+
+            prompt = (
+                "把以下对话压缩成一段简洁的滚动摘要，保留：关键事实、已做出的决定、未完成的任务、"
+                "工具输出的关键结果。用原文的语言输出，不超过 500 字。"
+            )
+            summary = chat_once(self.model, list(l2_messages) + [{"role": "user", "content": prompt}],
+                                max_tokens=SUMMARY_MAX_TOKENS, abort=self._abort)
+            summary = (summary or "").strip()
+            if not summary:
+                raise RuntimeError("empty summary")
+            return _HEADER_SUMMARY + summary
+        except Exception:  # noqa: BLE001 - a summary must never break the run
+            return _HEADER_FOLDED
+
+    def _compress_context(self) -> dict | None:
+        """Three-level compression when occupancy passes the trigger ratio.
+
+        L2 (oldest ~20%): summarise (LLM) or fold (deterministic) into one user message.
+        L1 (next ~30%):    truncate oversized tool results.
+        L0 (newest ~50%):  kept verbatim.
+
+        Returns a `context_compressed` event dict, or None when nothing was compressed.
+        """
+        window = max(WINDOW_MIN, min(WINDOW_MAX, int(self.context_window)))
+        before = estimate_messages_tokens(self.messages)
+        if before <= int(window * TRIGGER_RATIO) or len(self.messages) <= 1:
+            return None
+
+        l0_budget = max(1, int(window * L0_RATIO))
+        l1_budget = max(1, int(window * L1_RATIO))
+        sizes = [estimate_tokens(json.dumps(m, ensure_ascii=False)) for m in self.messages]
+        n = len(self.messages)
+
+        # L0: newest messages within l0_budget
+        acc = 0
+        cut0 = n
+        for i in range(n - 1, 0, -1):
+            if cut0 < n and acc + sizes[i] > l0_budget:
+                break
+            acc += sizes[i]
+            cut0 = i
+        cut0 = self._align_back(cut0)
+
+        # L1: messages just before L0 within l1_budget
+        acc = 0
+        cut1 = cut0
+        for i in range(cut0 - 1, 0, -1):
+            if cut1 < cut0 and acc + sizes[i] > l1_budget:
+                break
+            acc += sizes[i]
+            cut1 = i
+        cut1 = self._align_back(cut1)
+
+        levels: list[int] = []
+        summarized = False
+        new_messages = [self.messages[0]]  # system prompt survives untouched
+
+        # L2
+        if cut1 > 1:
+            l2_messages = self.messages[1:cut1]
+            if self.summarize and self.model.get("api_key"):
+                summary = self._summarize(l2_messages)
+                summarized = not summary.startswith(_HEADER_FOLDED)
+            else:
+                summary = _HEADER_FOLDED
+            new_messages.append({"role": "user", "content": summary})
+            levels.append(2)
+
+        # L1
+        l1_applied = False
+        for m in self.messages[cut1:cut0]:
+            nm, changed = self._l1_truncate(m)
+            new_messages.append(nm)
+            l1_applied = l1_applied or changed
+        if l1_applied:
+            levels.append(1)
+
+        # L0
+        new_messages.extend(self.messages[cut0:])
+        self.messages = new_messages
+
+        # Fallback: still over the target — cut the single largest message.
+        if estimate_messages_tokens(self.messages) > int(window * TARGET_RATIO):
+            self._truncate_largest()
+
+        after = estimate_messages_tokens(self.messages)
+        return {
+            "type": "context_compressed",
+            "levels": sorted(levels),
+            "before_tokens": before,
+            "after_tokens": after,
+            "freed_tokens": max(0, before - after),
+            "summarized": summarized,
+            "at": time.time(),
+        }
+
+    def _usage_event(self) -> dict:
+        return {
+            "type": "context_usage",
+            "current_tokens": estimate_messages_tokens(self.messages),
+            "window_tokens": int(self.context_window),
+        }
+
     def reset(self) -> None:
         """Stop any run and drop the conversation, keeping the system prompt."""
         self._abort.set()
@@ -151,9 +384,10 @@ class Agent:
                     reason = "aborted"
                     break
                 yield {"type": "turn_start", "turn": turn}
-                dropped = self._trim_context()
-                if dropped:
-                    yield {"type": "context_trimmed", "dropped": dropped}
+                compressed = self._compress_context()
+                if compressed is not None:
+                    yield compressed
+                    yield self._usage_event()
 
                 assistant_text = ""
                 calls: list[dict] = []
@@ -179,6 +413,7 @@ class Agent:
                     message["tool_calls"] = calls
                 self.messages.append(message)
                 yield {"type": "turn_end", "turn": turn, "assistant_text": assistant_text}
+                yield self._usage_event()
 
                 if abort.is_set():
                     reason = "aborted"

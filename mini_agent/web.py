@@ -27,7 +27,15 @@ if __package__ in (None, ""):  # ran as a file (`python3 mini_agent/web.py`), no
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     __package__ = "mini_agent"
 
-from .core import DEFAULT_SYSTEM_PROMPT, Agent, tolerate_console_encoding
+from .core import (
+    DEFAULT_SYSTEM_PROMPT,
+    Agent,
+    WINDOW_DEFAULT,
+    WINDOW_MAX,
+    WINDOW_MIN,
+    estimate_messages_tokens,
+    tolerate_console_encoding,
+)
 from .llm import stream_chat
 from .tools import TOOL_NAMES, build_tools
 from .__main__ import _model_config
@@ -71,6 +79,8 @@ def _defaults() -> dict:
         "max_turns": DEFAULT_MAX_TURNS,
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "ask_shell": True,
+        "context_window": WINDOW_DEFAULT,
+        "summarize": False,
         "tools": list(TOOL_NAMES),
     }
 
@@ -115,6 +125,8 @@ def _settings_payload() -> dict:
         "max_turns": config["max_turns"],
         "system_prompt": config["system_prompt"],
         "ask_shell": bool(config["ask_shell"]),
+        "context_window": int(config["context_window"]),
+        "summarize": bool(config["summarize"]),
         "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
         "toolNames": list(TOOL_NAMES),
         "hasKey": bool(key),
@@ -162,6 +174,17 @@ def _clean_changes(body: dict) -> dict:
         changes["system_prompt"] = str(body["system_prompt"] or "").strip() or DEFAULT_SYSTEM_PROMPT
     if "ask_shell" in body:
         changes["ask_shell"] = bool(body["ask_shell"])
+    if "context_window" in body:
+        raw = body["context_window"]
+        if raw in ("", None):
+            changes["context_window"] = WINDOW_DEFAULT
+        else:
+            value = int(raw)
+            if not WINDOW_MIN <= value <= WINDOW_MAX:
+                raise ValueError(f"context_window must be between {WINDOW_MIN} and {WINDOW_MAX}")
+            changes["context_window"] = value
+    if "summarize" in body:
+        changes["summarize"] = bool(body["summarize"])
     if "tools" in body:
         raw = body["tools"]
         if not isinstance(raw, list):
@@ -183,6 +206,8 @@ def _apply_settings() -> None:
     for session in sessions:
         session.agent.model = _model_from(config)
         session.agent.max_turns = int(config["max_turns"])
+        session.agent.context_window = int(config["context_window"])
+        session.agent.summarize = bool(config["summarize"])
         _rebuild_agent_surface(session, base_prompt, base_tools)
 
 
@@ -301,6 +326,8 @@ class Session:
             max_turns=int(config["max_turns"]),
             system_prompt=_effective_prompt(config["system_prompt"]),
             tools=_effective_tools(build_tools(config["tools"])),
+            context_window=int(config["context_window"]),
+            summarize=bool(config["summarize"]),
         )
 
     # ------------------------------------------------------------------ state
@@ -312,6 +339,10 @@ class Session:
             "cwd": self.cwd,
             "messages": sum(1 for m in self.agent.history() if m["role"] == "user"),
             "running": self.is_running(),
+            "context": {
+                "current_tokens": estimate_messages_tokens(self.agent.messages),
+                "window_tokens": int(self.agent.context_window),
+            },
         }
 
     def is_running(self) -> bool:
