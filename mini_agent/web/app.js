@@ -736,6 +736,7 @@ async function openSettings() {
   } catch (err) {
     setNote(String(err.message || err), "bad");
   }
+  loadSkills();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -826,6 +827,222 @@ function wireSettings() {
   });
 }
 
+/* ------------------------------------------------------------------ skills */
+
+let skillsList = [];
+
+const SKILL_ERR = {
+  too_large: "压缩包超过大小上限",
+  not_zip: "不是有效的 zip 文件",
+  missing_skill_md: "zip 内缺少 SKILL.md",
+  missing_name: "SKILL.md 缺少 name 字段",
+  bad_frontmatter: "SKILL.md 的 frontmatter 无法解析",
+  zip_slip: "压缩包内包含非法路径，已拒绝解压",
+  duplicate: "同名 skill 已存在",
+  not_found: "没有这个 skill",
+};
+
+const skillMsg = (err) => err.message || SKILL_ERR[err.code] || "操作失败";
+
+function fmtBytes(n) {
+  if (n == null) return "";
+  if (typeof n === "string") return n; // backend may already format it
+  if (typeof n !== "number" || Number.isNaN(n)) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1048576) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+function setSkillNote(text, kind) {
+  const el = $("skillNote");
+  el.textContent = text || "";
+  el.className = `skill-note${kind ? ` ${kind}` : ""}`;
+  el.hidden = !text;
+}
+
+function setSkillBusy(busy) {
+  $("skillDrop").classList.toggle("busy", busy);
+  $("skillDropHint").textContent = busy ? "上传中…" : "拖入 .zip，或点击选择";
+}
+
+async function apiSkills(path, body) {
+  const res = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json", "X-Mini-Agent": "1" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || `${res.status} ${res.statusText}`);
+    err.code = data.code;
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function renderSkills(skills) {
+  const box = $("skillList");
+  box.textContent = "";
+  if (!skills || !skills.length) {
+    const empty = document.createElement("div");
+    empty.className = "skill-empty";
+    empty.textContent = "还没有 skill。上传一个 .zip 开始。";
+    box.appendChild(empty);
+    return;
+  }
+  for (const s of skills) {
+    const item = document.createElement("div");
+    item.className = "skill-item" + (s.enabled ? "" : " off");
+
+    const main = document.createElement("div");
+    main.className = "skill-main";
+    const name = document.createElement("div");
+    name.className = "skill-name";
+    name.textContent = s.name || "";
+    name.title = s.name || "";
+    const desc = document.createElement("div");
+    desc.className = "skill-desc";
+    desc.textContent = s.description || "";
+    desc.title = s.description || "";
+    const meta = document.createElement("div");
+    meta.className = "skill-meta";
+    meta.textContent = [
+      fmtBytes(s.size),
+      s.files != null ? `${s.files} file${s.files === 1 ? "" : "s"}` : "",
+      s.version ? `v${s.version}` : "",
+    ].filter(Boolean).join(" · ");
+    main.append(name, desc, meta);
+
+    const sw = document.createElement("label");
+    sw.className = "skill-switch";
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = !!s.enabled;
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", `${s.enabled ? "停用" : "启用"} ${s.name}`);
+    toggle.onchange = () => toggleSkill(s.name, toggle.checked);
+    const track = document.createElement("span");
+    track.className = "track";
+    sw.append(toggle, track);
+
+    const del = document.createElement("button");
+    del.className = "skill-del";
+    del.textContent = "×";
+    del.title = "删除这个 skill";
+    del.setAttribute("aria-label", `删除 ${s.name}`);
+    del.onclick = () => deleteSkill(s.name);
+
+    item.append(main, sw, del);
+    box.appendChild(item);
+  }
+}
+
+async function loadSkills() {
+  try {
+    const data = await apiSkills("/api/skills");
+    skillsList = data.skills || [];
+    renderSkills(skillsList);
+  } catch (err) {
+    setSkillNote(`加载 skill 列表失败：${skillMsg(err)}`, "bad");
+    const box = $("skillList");
+    box.textContent = "";
+    const retry = document.createElement("button");
+    retry.className = "btn";
+    retry.textContent = "重试";
+    retry.onclick = () => { setSkillNote(""); loadSkills(); };
+    box.appendChild(retry);
+  }
+}
+
+function readZipBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const comma = dataUrl.indexOf(",");
+      resolve(comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadSkill(file, overwrite) {
+  setSkillNote("");
+  setSkillBusy(true);
+  try {
+    const zip = await readZipBase64(file);
+    const data = await apiSkills("/api/skills/upload", { zip, overwrite });
+    const name = (data.skill && data.skill.name) || "";
+    setSkillNote(`已安装「${name}」`, "ok");
+    await loadSkills();
+    setSkillBusy(false);
+  } catch (err) {
+    setSkillBusy(false);
+    if (err.code === "duplicate" && !overwrite) {
+      const name = ((err.message || "").match(/[「『]([^」』]+)[」』]/) || [])[1] || "";
+      const msg = name ? `同名 skill「${name}」已存在，是否覆盖？` : "同名 skill 已存在，是否覆盖？";
+      if (confirm(msg)) uploadSkill(file, true);
+      return;
+    }
+    setSkillNote(skillMsg(err), "bad");
+  }
+}
+
+async function toggleSkill(name, enabled) {
+  setSkillNote("");
+  const prev = skillsList;
+  skillsList = prev.map((s) => (s.name === name ? { ...s, enabled } : s));
+  renderSkills(skillsList);
+  try {
+    const data = await apiSkills("/api/skills/enable", { name, enabled });
+    skillsList = data.skills || skillsList;
+    renderSkills(skillsList);
+    setSkillNote(`${enabled ? "已启用" : "已停用"}「${name}」，下一回合起生效`, "ok");
+  } catch (err) {
+    skillsList = prev;
+    renderSkills(skillsList);
+    setSkillNote(skillMsg(err), "bad");
+  }
+}
+
+async function deleteSkill(name) {
+  if (!confirm(`删除 skill「${name}」？其目录将从 ~/.mini_agent/skills 移除。`)) return;
+  setSkillNote("");
+  try {
+    await apiSkills("/api/skills/delete", { name });
+    await loadSkills();
+    setSkillNote(`已删除「${name}」`, "ok");
+  } catch (err) {
+    setSkillNote(skillMsg(err), "bad");
+  }
+}
+
+function wireSkills() {
+  const drop = $("skillDrop");
+  const file = $("skillFile");
+  drop.onclick = () => file.click();
+  drop.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); file.click(); }
+  });
+  file.onchange = () => {
+    const f = file.files && file.files[0];
+    if (f) uploadSkill(f, false);
+    file.value = "";
+  };
+  ["dragenter", "dragover"].forEach((type) =>
+    drop.addEventListener(type, (e) => { e.preventDefault(); drop.classList.add("drag"); })
+  );
+  ["dragleave", "drop"].forEach((type) =>
+    drop.addEventListener(type, (e) => { e.preventDefault(); drop.classList.remove("drag"); })
+  );
+  drop.addEventListener("drop", (e) => {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) uploadSkill(f, false);
+  });
+}
+
 /* ----------------------------------------------------------------------- ui */
 
 function autoGrow() {
@@ -858,6 +1075,7 @@ function setTheme(pref) {
 function boot() {
   paintTheme();
   wireSettings();
+  wireSkills();
 
   // quick toggle: flips to the opposite of what is on screen, leaving "system" behind
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");

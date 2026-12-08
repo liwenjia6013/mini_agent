@@ -471,3 +471,65 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .switch span { display: none; }
   .title { max-width: 30%; }
 }
+
+/* ------------------------------------------------------------------ skills */
+.skill-drop {
+  display: grid; place-items: center; gap: 5px;
+  border: 1px dashed var(--border); border-radius: 9px;
+  padding: 15px 12px; cursor: pointer; text-align: center;
+  color: var(--text-muted); font-size: 12.5px;
+  background: var(--tool-bg); margin-bottom: 12px;
+  transition: border-color .15s, background .15s, color .15s, opacity .15s;
+}
+.skill-drop:hover, .skill-drop.drag { border-color: var(--accent); color: var(--text); background: var(--bg); }
+.skill-drop.busy { opacity: .55; pointer-events: none; }
+.skill-drop-icon { font-size: 16px; line-height: 1; color: var(--text-dim); }
+
+.skill-list { display: flex; flex-direction: column; gap: 6px; }
+.skill-empty { font: 12px/1.6 var(--ui); color: var(--text-dim); padding: 4px 2px; }
+
+.skill-item {
+  display: flex; align-items: center; gap: 10px;
+  border: 1px solid var(--border); border-radius: 9px;
+  padding: 8px 10px; background: var(--tool-bg);
+}
+.skill-item.off { opacity: .6; }
+.skill-main { flex: 1; min-width: 0; }
+.skill-name {
+  font: 600 12.5px/1.4 var(--mono); color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.skill-desc {
+  font: 11.5px/1.45 var(--ui); color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.skill-meta { font: 10.5px/1.4 var(--mono); color: var(--text-dim); }
+
+.skill-switch { flex: 0 0 auto; display: inline-flex; cursor: pointer; position: relative; }
+.skill-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.skill-switch .track {
+  display: block; width: 34px; height: 20px; border-radius: 999px;
+  background: var(--bg-hover); border: 1px solid var(--border); position: relative;
+  transition: background .15s, border-color .15s;
+}
+.skill-switch .track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+  border-radius: 50%; background: var(--text-dim);
+  transition: transform .15s, background .15s;
+}
+.skill-switch input:checked + .track { background: var(--accent); border-color: var(--accent); }
+.skill-switch input:checked + .track::after { transform: translateX(14px); background: var(--accent-contrast); }
+.skill-switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.skill-del {
+  flex: 0 0 auto; border: 0; background: transparent; color: var(--text-dim);
+  font-size: 16px; line-height: 1; padding: 2px 5px; opacity: 0; border-radius: 6px;
+}
+.skill-item:hover .skill-del, .skill-del:focus-visible { opacity: 1; }
+.skill-del:hover { color: var(--danger); }
+@media (hover: none) { .skill-del { opacity: 1; } }
+
+.skill-note { font: 11.5px/1.6 var(--mono); color: var(--text-dim); margin-top: 10px; overflow-wrap: anywhere; }
+.skill-note[hidden] { display: none; }
+.skill-note.ok { color: var(--verb); }
+.skill-note.bad { color: var(--danger); }

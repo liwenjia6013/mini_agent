@@ -31,6 +31,7 @@ from .core import DEFAULT_SYSTEM_PROMPT, Agent, tolerate_console_encoding
 from .llm import stream_chat
 from .tools import TOOL_NAMES, build_tools
 from .__main__ import _model_config
+from . import skills as skills_mod
 
 __all__ = ["Session", "serve", "main"]
 
@@ -170,15 +171,14 @@ def _clean_changes(body: dict) -> dict:
 def _apply_settings() -> None:
     """Push saved settings into every live session, so a change does not need a new chat."""
     config = _settings()
+    base_prompt = config["system_prompt"]
+    base_tools = build_tools(config["tools"])
     with _sessions_lock:
         sessions = list(_sessions.values())
     for session in sessions:
         session.agent.model = _model_from(config)
         session.agent.max_turns = int(config["max_turns"])
-        session.agent.system_prompt = config["system_prompt"]
-        session.agent.use_tools(build_tools(config["tools"]))
-        if session.agent.messages:
-            session.agent.messages[0]["content"] = config["system_prompt"]
+        _rebuild_agent_surface(session, base_prompt, base_tools)
 
 
 def _test_settings() -> dict:
@@ -197,6 +197,43 @@ def _test_settings() -> dict:
         return {"ok": False, "error": str(err)[:600]}
     return {"ok": True, "model": config["model"], "reply": ""}
 
+
+# ------------------------------------------------------------------- skills
+def _skills_dir() -> str:
+    """Skill storage follows SETTINGS_PATH, so tests (and the user) stay isolated."""
+    return os.path.join(os.path.dirname(SETTINGS_PATH), "skills")
+
+
+def _skills_state_path() -> str:
+    return os.path.join(os.path.dirname(SETTINGS_PATH), "skills-state.json")
+
+
+def _effective_prompt(base: str) -> str:
+    return skills_mod.effective_system_prompt(base, _skills_dir(), _skills_state_path())
+
+
+def _effective_tools(base: list[dict]) -> list[dict]:
+    return skills_mod.effective_tools(base, _skills_dir(), _skills_state_path())
+
+
+def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
+    """Recompose the system prompt and tool list. A running turn picks the new value up
+    on its next model call — the run itself is never interrupted."""
+    session.agent.system_prompt = base_prompt
+    session.agent.use_tools(_effective_tools(base_tools))
+    if session.agent.messages:
+        session.agent.messages[0]["content"] = _effective_prompt(base_prompt)
+
+
+def _apply_skills() -> None:
+    """Push a skill add/remove/enable/disable into every live session."""
+    config = _settings()
+    base_prompt = config["system_prompt"]
+    base_tools = build_tools(config["tools"])
+    with _sessions_lock:
+        sessions = list(_sessions.values())
+    for session in sessions:
+        _rebuild_agent_surface(session, base_prompt, base_tools)
 
 
 class _Approval:
@@ -257,8 +294,8 @@ class Session:
             cwd=cwd,
             approve=self._approve,
             max_turns=int(config["max_turns"]),
-            system_prompt=config["system_prompt"],
-            tools=build_tools(config["tools"]),
+            system_prompt=_effective_prompt(config["system_prompt"]),
+            tools=_effective_tools(build_tools(config["tools"])),
         )
 
     # ------------------------------------------------------------------ state
@@ -521,6 +558,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _json_skill_error(self, err) -> None:
+        status = {
+            "too_large": 413, "not_zip": 400, "missing_skill_md": 422, "missing_name": 422,
+            "bad_frontmatter": 422, "zip_slip": 422, "duplicate": 409, "not_found": 404,
+            "invalid_path": 400,
+        }.get(err.code, 400)
+        return self._json({"error": err.message, "code": err.code}, status)
+
     def _file(self, name: str) -> None:
         path = os.path.join(WEB_DIR, name)
         try:
@@ -599,6 +644,18 @@ class Handler(BaseHTTPRequestHandler):
             pending = {"rid": request.rid, "command": request.command} if request else None
             return self._json({"approval": pending})
 
+        if url.path == "/api/skills":
+            return self._json({"skills": skills_mod.list_skills(_skills_dir(), _skills_state_path())})
+
+        if url.path == "/api/skills/read":
+            name = (query.get("name") or [""])[0]
+            path = (query.get("path") or [""])[0]
+            try:
+                result = skills_mod.read_skill(name, path or None, _skills_dir())
+            except skills_mod.SkillError as err:
+                return self._json_skill_error(err)
+            return self._json({"ok": True, "name": result["name"], "path": result["path"], "content": result["content"]})
+
         return self._json({"error": "not found"}, 404)
 
     # ------------------------------------------------------------------- POST
@@ -650,6 +707,39 @@ class Handler(BaseHTTPRequestHandler):
 
         if url.path == "/api/settings/test":
             return self._json(_test_settings())
+
+        if url.path == "/api/skills/upload":
+            try:
+                data_b64 = body.get("zip")
+                if not isinstance(data_b64, str) or not data_b64:
+                    raise skills_mod.SkillError("缺少 zip 内容", "not_zip")
+                try:
+                    raw = base64.b64decode(data_b64, validate=False)
+                except (binascii.Error, ValueError):
+                    raise skills_mod.SkillError("zip base64 解码失败", "not_zip")
+                skill = skills_mod.install_zip(raw, bool(body.get("overwrite")), _skills_dir(), _skills_state_path())
+            except skills_mod.SkillError as err:
+                return self._json_skill_error(err)
+            _apply_skills()
+            return self._json({"ok": True, "skill": skill}, 201)
+
+        if url.path == "/api/skills/enable":
+            try:
+                skills = skills_mod.set_enabled(
+                    str(body.get("name") or ""), bool(body.get("enabled")), _skills_dir(), _skills_state_path()
+                )
+            except skills_mod.SkillError as err:
+                return self._json_skill_error(err)
+            _apply_skills()
+            return self._json({"ok": True, "skills": skills})
+
+        if url.path == "/api/skills/delete":
+            try:
+                skills_mod.delete_skill(str(body.get("name") or ""), _skills_dir(), _skills_state_path())
+            except skills_mod.SkillError as err:
+                return self._json_skill_error(err)
+            _apply_skills()
+            return self._json({"ok": True})
 
         session = _get_session(body.get("session"))
         if not session:
@@ -904,6 +994,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> 
     """Start the UI server; returns it so callers (and tests) can shut it down."""
     _load_workspace(cwd or _workspace)
     _scan_sessions()
+    skills_mod.list_skills(_skills_dir(), _skills_state_path())  # log invalid skill dirs at boot
     _open_initial_session()
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
