@@ -879,6 +879,31 @@ def _open_initial_session() -> Session:
 _pick_lock = threading.Lock()
 
 
+def _windows_picker_script() -> str:
+    """The Windows folder-picker body, kept in web/pick_folder.ps1 so it can be run standalone
+    (pwsh -File / powershell -File). Read at call time, not import time, so a frozen build reads
+    the bundled copy from WEB_DIR."""
+    with open(os.path.join(WEB_DIR, "pick_folder.ps1"), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _windows_shell() -> str:
+    """pwsh (PowerShell 7) if installed, else powershell.
+
+    shutil.which is wrapped: when tests mock sys.platform/os.name to "win32"/"nt" on a POSIX
+    host, shutil's lazily-imported _winapi is still None and which() raises. On a real Windows
+    box that path is fine, so we only guard the lookup, not the real behaviour.
+    """
+    for name in ("pwsh", "powershell"):
+        try:
+            found = shutil.which(name)
+        except Exception:  # noqa: BLE001 - os/sys mocks can leave shutil._winapi unset
+            found = None
+        if found:
+            return found
+    return "powershell"
+
+
 def _pick_folder() -> str:
     """Open the OS folder chooser. Returns "" when the user cancels.
 
@@ -901,37 +926,15 @@ def _pick_folder() -> str:
         return proc.stdout.strip()
 
     if os.name == "nt":
-        # The path comes back base64-encoded, which is pure ASCII. Two Windows traps disappear
-        # with it: PowerShell's stdout is encoded with the console code page (a folder named
-        # 桌面 arrived as mojibake), and writing UTF-8 via [Text.Encoding]::UTF8 prepends a BOM,
-        # which is not whitespace — it survives .strip(), so isdir("\ufeffC:\\...") was False and
-        # every folder picked from the dialog came back as "Not a directory".
-        # -Sta: FolderBrowserDialog is COM and PowerShell 5.1 hosts it more reliably in a STA.
-        #
-        # The dialog is shown on an invisible TopMost owner form. Without an owner it lands on
-        # the z-order Windows happens to pick for a process that has no visible window — and
-        # this process is a background server, so it cannot claim the foreground either. The
-        # report was "sometimes the dialog opens behind the browser"; the owner makes it
-        # deterministic, and TopMost on the owner is what carries it (setting it on the
-        # dialog alone does nothing). -WindowStyle Hidden keeps the console from flashing.
-        script = (
-            "Add-Type -AssemblyName System.Windows.Forms;"
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-            "$d.Description = 'Choose a workspace';"
-            "$d.ShowNewFolderButton = $true;"
-            "$o = New-Object System.Windows.Forms.Form;"
-            "$o.TopMost = $true;"
-            "$o.ShowInTaskbar = $false;"
-            "$o.FormBorderStyle = 'None';"
-            "$o.Opacity = 0;"
-            "$o.StartPosition = 'CenterScreen';"
-            "$o.Show();"
-            "$r = $d.ShowDialog($o);"
-            "$o.Close();"
-            "if ($r -eq 'OK') {"
-            " [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) }"
-        )
-        proc = subprocess.run(["powershell", "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", script],
+        # Prefer pwsh (PowerShell 7) — its cold start is much faster than Windows PowerShell
+        # 5.1. Fall back to `powershell` when pwsh is not installed. Both run -Sta (the dialog
+        # is COM) and -WindowStyle Hidden (no console flash).
+        # The picker body lives in web/pick_folder.ps1: a modern IFileOpenDialog (FOS_PICKFOLDERS)
+        # instead of the old FolderBrowserDialog that walked the whole shell tree; it keeps the
+        # invisible TopMost owner (z-order) and base64(UTF-8) output (BOM / code-page safe).
+        shell = _windows_shell()
+        script = _windows_picker_script()
+        proc = subprocess.run([shell, "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", script],
                               capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
