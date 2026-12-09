@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from typing import Iterator
 
-__all__ = ["normalize_base_url", "stream_chat", "build_tool_spec", "chat_once"]
+__all__ = ["normalize_base_url", "models_url", "list_models", "stream_chat", "build_tool_spec", "chat_once"]
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -20,6 +20,83 @@ def normalize_base_url(base_url: str) -> str:
     if url.lower().endswith("/chat/completions"):
         return url
     return url + "/chat/completions"
+
+
+def models_url(base_url: str) -> str:
+    """The sibling /models endpoint, derived from whatever base_url the user typed."""
+    chat = normalize_base_url(base_url)
+    return chat[: -len("/chat/completions")] + "/models"
+
+
+def _model_ids(payload) -> list[str]:
+    """Pull id strings out of the shapes providers actually return.
+
+    OpenAI & friends answer {"data": [{"id": ...}]}; some gateways use {"models": [...]}
+    or a bare array. Anything unrecognised is an error rather than a silent empty list —
+    "0 models" and "we could not read the answer" are different things to the user.
+    """
+    items = payload
+    if isinstance(payload, dict):
+        items = payload.get("data")
+        if items is None:
+            items = payload.get("models")
+    if not isinstance(items, list):
+        raise RuntimeError(f"listing models failed: unexpected response shape — {str(payload)[:200]}")
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = item.get("id") or item.get("name") or item.get("model")
+        else:
+            name = None
+        if not isinstance(name, str):
+            continue
+        name = name.strip()
+        if name and name not in seen:
+            seen.add(name)
+            ids.append(name)
+    return ids
+
+
+def list_models(config: dict) -> list[str]:
+    """GET {base}/models; returns the model ids the endpoint currently serves.
+
+    Timeout is capped at 10s on purpose: the settings page calls this while the user
+    waits, and a slow endpoint must not freeze the drawer.
+    """
+    api_key = config.get("api_key")
+    if not api_key:
+        raise RuntimeError("Missing API key. Set OPENAI_API_KEY (or LLM_API_KEY).")
+    try:
+        timeout = float(config.get("timeout") or 10)
+    except (TypeError, ValueError):
+        timeout = 10.0
+    timeout = max(1.0, min(timeout, 10.0))
+
+    req = urllib.request.Request(
+        models_url(config.get("base_url", "")),
+        headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="GET",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode("utf-8", "replace")[:300]
+        raise RuntimeError(f"listing models failed: HTTP {err.code} {err.reason} — {detail}")
+    except urllib.error.URLError as err:
+        raise RuntimeError(f"listing models failed: {err.reason}")
+
+    try:
+        raw = resp.read().decode("utf-8", "replace")
+    finally:
+        resp.close()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"listing models failed: the endpoint did not answer with JSON — {raw[:160]!r}") from None
+    return _model_ids(payload)
 
 
 def build_tool_spec(tool: dict) -> dict:

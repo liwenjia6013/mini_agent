@@ -674,13 +674,101 @@ function showApproval(request) {
 
 const settingsFields = {
   base_url: "setBaseUrl",
-  model: "setModel",
   temperature: "setTemp",
   max_tokens: "setMaxTokens",
   max_turns: "setMaxTurns",
   system_prompt: "setSystemPrompt",
   context_window: "setContextWindow",
 };
+
+/* The model is a dropdown filled from GET /api/models, with "自定义…" as the escape hatch:
+   a gateway that has no /models must still let you type a model name. */
+const CUSTOM_MODEL = "__custom__";
+
+function setModelOptions(models, current, placeholder) {
+  const sel = $("setModel");
+  const list = [];
+  for (const name of [current, ...(models || [])]) {
+    if (name && !list.includes(name)) list.push(name);
+  }
+  sel.textContent = "";
+  if (placeholder) {
+    const loading = document.createElement("option");
+    loading.value = "";
+    loading.textContent = placeholder;
+    loading.disabled = true;
+    sel.appendChild(loading);
+  }
+  for (const name of list) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+  const custom = document.createElement("option");
+  custom.value = CUSTOM_MODEL;
+  custom.textContent = "自定义…";
+  sel.appendChild(custom);
+
+  if (placeholder) sel.value = "";
+  else if (list.includes(current)) sel.value = current;
+  else if (list.length) sel.value = list[0];
+  else sel.value = CUSTOM_MODEL; // nothing known at all: make typing the only option
+  syncCustomModel();
+}
+
+/** Reveal the text box only when "自定义…" is the selection. */
+function syncCustomModel() {
+  const custom = $("setModel").value === CUSTOM_MODEL;
+  $("modelCustomRow").hidden = !custom;
+  if (custom) $("setModelCustom").focus({ preventScroll: true });
+}
+
+function modelSelectValue() {
+  const sel = $("setModel");
+  const value = sel.value === CUSTOM_MODEL ? $("setModelCustom").value : sel.value;
+  return (value || "").trim() || state.model || "";
+}
+
+async function loadModels() {
+  const sel = $("setModel");
+  const current = modelSelectValue() || state.model || "";
+  sel.disabled = true;
+  $("refreshModels").disabled = true;
+  setModelOptions([current], current, "加载中…");
+  try {
+    const data = await api("/api/models");
+    if (data.ok) {
+      setModelOptions(data.models, data.current || current);
+      $("modelHint").textContent = `${data.models.length} model${data.models.length === 1 ? "" : "s"} from the endpoint`;
+      if (!data.models.length) {
+        setNote("接入点没有返回任何模型，可手填名称", "bad");
+        $("setModel").value = CUSTOM_MODEL;
+        syncCustomModel();
+      }
+    } else if (data.code === "no_key") {
+      // Not an error — nothing is configured yet. Keep the drawer quiet and just say why
+      // the list is empty, so the first open does not greet the user with red text.
+      $("modelHint").textContent = "save an API key to load the list";
+      setModelOptions([current], current);
+    } else {
+      setNote(`模型列表获取失败：${data.error || data.code}（可手填）`, "bad");
+      setModelOptions([current], current);
+      $("setModel").value = CUSTOM_MODEL;
+      $("setModelCustom").value = current;
+      syncCustomModel();
+    }
+  } catch (err) {
+    setNote(`模型列表获取失败：${err.message || err}（可手填）`, "bad");
+    setModelOptions([current], current);
+    $("setModel").value = CUSTOM_MODEL;
+    $("setModelCustom").value = current;
+    syncCustomModel();
+  } finally {
+    sel.disabled = false;
+    $("refreshModels").disabled = false;
+  }
+}
 
 const TOOL_DESC = {
   read: "read a file",
@@ -730,6 +818,8 @@ function fillSettings(s) {
   for (const [key, id] of Object.entries(settingsFields)) {
     $(id).value = s[key] === null || s[key] === undefined ? "" : s[key];
   }
+  $("setModelCustom").value = "";
+  setModelOptions([], s.model || "");
   $("setAskShell").checked = !!s.ask_shell;
   $("setSummarize").checked = !!s.summarize;
   $("setApiKey").value = "";
@@ -747,6 +837,7 @@ async function openSettings() {
     setNote(String(err.message || err), "bad");
   }
   loadSkills();
+  loadModels();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -761,6 +852,7 @@ function closeSettings() {
 function settingsBody() {
   const body = {};
   for (const [key, id] of Object.entries(settingsFields)) body[key] = $(id).value;
+  body.model = modelSelectValue();
   body.ask_shell = $("setAskShell").checked;
   body.summarize = $("setSummarize").checked;
   body.tools = [...$("setTools").querySelectorAll("label")]
@@ -806,6 +898,8 @@ function wireSettings() {
   $("keyWarn").onclick = () => openSettings();
   $("saveBtn").onclick = () => saveSettings();
   $("testBtn").onclick = () => testSettings();
+  $("refreshModels").onclick = () => loadModels();
+  $("setModel").onchange = syncCustomModel;
   $("resetPrompt").onclick = () => {
     $("setSystemPrompt").value = $("setSystemPrompt").dataset.default || "";
   };
@@ -815,6 +909,7 @@ function wireSettings() {
       fillSettings(await api("/api/settings"));
       await refreshState();
       setNote("saved key cleared", "ok");
+      loadModels(); // the list came from that key; refresh so it reflects "no key"
     } catch (err) {
       setNote(String(err.message || err), "bad");
     }

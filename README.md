@@ -31,6 +31,7 @@ python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout
 python3 tests/test_mini_agent.py               # 31 checks, no API key needed
 python3 tests/test_web.py                      # 28 checks: SSE, replay, approval, CSRF, persistence, scale, workspace
+python3 tests/test_models.py                   # 14 checks: /models derivation, fail-soft /api/models
 ```
 
 No key in this repo: the UI's ⚙ button saves one to `~/.mini_agent/settings.json` (0600), which
@@ -74,6 +75,13 @@ in 30ms and 380 DOM nodes instead of 1.3s and 15,000.
 `~/.mini_agent/settings.json` (mode 0600 — it holds the key). Env vars only seed that file; after that the file wins. Saving applies to
 live sessions too, and **Test connection** makes one real call instead of pretending. The key
 never travels back to the browser — it only ever sees `••••1234`.
+
+**The model picker is a dropdown fed by the endpoint.** Opening Settings asks
+`GET {base_url}/models` (with the saved key) and offers what the gateway actually serves;
+`↻` re-fetches. A gateway that has no `/models`, answers HTML, or rejects the key shows the
+reason as a note and flips to a free-text field, so the name can always be typed by hand —
+the saved model also always stays in the list, even when the gateway no longer advertises it.
+The request is capped at 10s so a slow endpoint cannot freeze the drawer.
 
 ```python
 from mini_agent import Agent

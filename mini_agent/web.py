@@ -36,7 +36,7 @@ from .core import (
     estimate_messages_tokens,
     tolerate_console_encoding,
 )
-from .llm import stream_chat
+from .llm import list_models, stream_chat
 from .tools import TOOL_NAMES, build_tools
 from .__main__ import _model_config
 from . import skills as skills_mod
@@ -226,6 +226,39 @@ def _test_settings() -> dict:
     except Exception as err:  # noqa: BLE001 - the point is to show the reason
         return {"ok": False, "error": str(err)[:600]}
     return {"ok": True, "model": config["model"], "reply": ""}
+
+
+def _available_models() -> dict:
+    """Ask the configured endpoint which models it serves.
+
+    Never raises and never returns 500: the settings page always needs an answer it can
+    render. A gateway that has no /models (404, HTML, or a bare-array dialect) ends up as
+    ok:false with a readable reason, and the page falls back to typing the model by hand.
+    """
+    config = _settings()
+    current = config.get("model") or ""
+    base = config.get("base_url") or ""
+    if not config.get("api_key"):
+        return {
+            "ok": False, "code": "no_key", "current": current, "base_url": base,
+            "error": "save an API key first — the model list comes from the endpoint",
+        }
+    try:
+        models = list_models({"base_url": base, "api_key": config.get("api_key"), "timeout": 10})
+    except RuntimeError as err:
+        message = str(err)
+        parse_failure = "not answer with JSON" in message or "response shape" in message
+        return {
+            "ok": False,
+            "code": "bad_response" if parse_failure else "request_failed",
+            "current": current,
+            "base_url": base,
+            "error": message[:600],
+        }
+    except Exception as err:  # noqa: BLE001 - a listing failure must stay a message, not a 500
+        return {"ok": False, "code": "request_failed", "current": current, "base_url": base,
+                "error": str(err)[:600]}
+    return {"ok": True, "models": models, "current": current, "base_url": base}
 
 
 # ------------------------------------------------------------------- skills
@@ -643,6 +676,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if url.path == "/api/settings":
             return self._json(_settings_payload())
+
+        if url.path == "/api/models":
+            # Read-only, and the answer is already fail-soft ({ok:false, error}) — the page
+            # shows a note instead of an exception, so a gateway without /models is not a bug.
+            return self._json(_available_models())
 
         if url.path == "/api/session":
             session = _get_session((query.get("id") or [""])[0])

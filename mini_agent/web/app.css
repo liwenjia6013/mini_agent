@@ -403,20 +403,23 @@ button { font: inherit; color: inherit; cursor: pointer; }
   font-size: 12px; font-weight: 550; color: var(--text); margin-bottom: 5px;
 }
 .field > span em { font: 400 11px/1.4 var(--ui); font-style: normal; color: var(--text-dim); }
-.field input, .field textarea {
+.field input, .field textarea, .field select {
   width: 100%; border: 1px solid var(--border); border-radius: 8px;
   background: var(--tool-bg); color: var(--text);
   font: 12.5px/1.55 var(--mono); padding: 7px 10px; outline: 0;
 }
+.field select { padding: 7px 8px; min-height: 33px; }
+.field select:disabled { opacity: .55; }
 .field textarea { resize: vertical; min-height: 90px; }
-.field input:focus, .field textarea:focus {
+.field input:focus, .field textarea:focus, .field select:focus {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   background: var(--bg);
 }
 .field.narrow input { max-width: 110px; }
 .field .inline { display: flex; gap: 7px; }
-.field .inline input { flex: 1; min-width: 0; }
+.field .inline input, .field .inline select { flex: 1; min-width: 0; }
 .field .inline .btn { flex: 0 0 auto; }
+#refreshModels { padding: 5px 10px; font-size: 14px; line-height: 1; }
 .pair { display: flex; gap: 10px; }
 .pair .field { flex: 1; min-width: 0; }
 .check {

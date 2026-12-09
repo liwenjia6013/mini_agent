@@ -93,8 +93,15 @@
           </div>
         </div>
         <label class="field">
-          <span>Model</span>
-          <input id="setModel" type="text" spellcheck="false" placeholder="gpt-4o-mini">
+          <span>Model <em id="modelHint">queried from the endpoint's /models</em></span>
+          <div class="inline">
+            <select id="setModel"></select>
+            <button class="btn" id="refreshModels" type="button" title="Fetch the model list again">↻</button>
+          </div>
+        </label>
+        <label class="field" id="modelCustomRow" hidden>
+          <span>Custom model <em>type the name when the list is unavailable</em></span>
+          <input id="setModelCustom" type="text" spellcheck="false" placeholder="gpt-4o-mini">
         </label>
         <div class="pair">
           <label class="field">
