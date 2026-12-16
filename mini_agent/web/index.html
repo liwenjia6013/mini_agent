@@ -63,6 +63,7 @@
   <main class="main">
     <header class="topbar">
       <button class="icon only-narrow" id="menuBtn" title="Sessions">☰</button>
+      <button class="icon" id="botsBtn" title="Bots" aria-label="管理 Bots">🤖</button>
       <div class="title" id="title">New chat</div>
       <div class="spacer"></div>
       <span class="model" id="model">—</span>
@@ -117,7 +118,7 @@
           </div>
         </div>
         <label class="field">
-          <span>Model <em id="modelHint">queried from the endpoint's /models</em></span>
+          <span>Model <em id="modelHint">点 ↻ 从接入点获取模型列表</em></span>
           <div class="inline">
             <select id="setModel"></select>
             <button class="btn" id="refreshModels" type="button" title="Fetch the model list again">↻</button>
@@ -190,35 +191,6 @@
         <div class="skill-note" id="skillNote" hidden></div>
       </section>
 
-      <section class="sec">
-        <h3>Bots</h3>
-        <div class="bot-list" id="botList"></div>
-        <button class="btn" id="addBotBtn" type="button">新建 bot</button>
-        <div class="bot-editor" id="botEdit" hidden>
-          <label class="field">
-            <span>名字 <em>@mention 用，唯一</em></span>
-            <input id="botName" type="text" spellcheck="false" placeholder="米设">
-          </label>
-          <label class="field">
-            <span>角色</span>
-            <input id="botRole" type="text" spellcheck="false" placeholder="设计师">
-          </label>
-          <div class="field">
-            <span>人设 <em>system prompt，留空用默认</em></span>
-            <textarea id="botPrompt" rows="5" spellcheck="false" placeholder="你是…"></textarea>
-          </div>
-          <div class="field">
-            <span>颜色</span>
-            <div class="bot-colors" id="botColors"></div>
-          </div>
-          <div class="bot-edit-actions">
-            <button class="btn" id="botCancel" type="button">Cancel</button>
-            <button class="btn primary" id="botSave" type="button">Save</button>
-          </div>
-        </div>
-        <div class="bot-note" id="botNote" hidden></div>
-      </section>
-
     </div>
 
     <footer class="drawer-foot">
@@ -229,6 +201,42 @@
       </div>
     </footer>
   </aside>
+</div>
+<div class="bots-modal" id="botsModal" hidden role="dialog" aria-modal="true" aria-labelledby="botsModalTitle">
+  <div class="bots-modal-mask" data-bots-close></div>
+  <div class="bots-modal-panel">
+    <header class="bots-modal-head">
+      <span id="botsModalTitle">Bots</span>
+      <button class="icon" data-bots-close title="Close (esc)" aria-label="关闭">✕</button>
+    </header>
+    <div class="bots-modal-body">
+      <div class="bot-list" id="botList"></div>
+      <button class="btn" id="addBotBtn" type="button">新建 bot</button>
+      <div class="bot-editor" id="botEdit" hidden>
+        <label class="field">
+          <span>名字 <em>@mention 用，唯一</em></span>
+          <input id="botName" type="text" spellcheck="false" placeholder="米设">
+        </label>
+        <label class="field">
+          <span>角色</span>
+          <input id="botRole" type="text" spellcheck="false" placeholder="设计师">
+        </label>
+        <div class="field">
+          <span>人设 <em>system prompt，留空用默认</em></span>
+          <textarea id="botPrompt" rows="5" spellcheck="false" placeholder="你是…"></textarea>
+        </div>
+        <div class="field">
+          <span>颜色</span>
+          <div class="bot-colors" id="botColors"></div>
+        </div>
+        <div class="bot-edit-actions">
+          <button class="btn" id="botCancel" type="button">Cancel</button>
+          <button class="btn primary" id="botSave" type="button">Save</button>
+        </div>
+      </div>
+      <div class="bot-note" id="botNote" hidden></div>
+    </div>
+  </div>
 </div>
 <script src="/app.js"></script>
 </body>

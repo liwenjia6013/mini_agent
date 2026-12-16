@@ -687,3 +687,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .mention-item.sel { background: var(--bg-hover); }
 .mention-name { font-weight: 600; }
 .mention-role { color: var(--text-dim); font-size: 11px; }
+
+/* ------------------------------------------------------------ bots modal */
+.bots-modal {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+}
+.bots-modal[hidden] { display: none; }
+.bots-modal-mask { position: absolute; inset: 0; background: rgba(0, 0, 0, .28); }
+[data-theme="dark"] .bots-modal-mask { background: rgba(0, 0, 0, .5); }
+.bots-modal-panel {
+  position: relative; width: min(480px, calc(100% - 32px));
+  max-height: min(80vh, 640px); display: flex; flex-direction: column;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .18); animation: drawerIn .18s ease;
+}
+.bots-modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 14px 12px 20px; border-bottom: 1px solid var(--border);
+  font-weight: 600; font-size: 13.5px;
+}
+.bots-modal-body { flex: 1; overflow-y: auto; padding: 16px 20px 20px; }

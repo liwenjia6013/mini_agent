@@ -918,6 +918,7 @@ function fillSettings(s) {
   }
   $("setModelCustom").value = "";
   setModelOptions([], s.model || "");
+  $("modelHint").textContent = "点 ↻ 从接入点获取模型列表";
   $("setAskShell").checked = !!s.ask_shell;
   $("setSummarize").checked = !!s.summarize;
   $("setApiKey").value = "";
@@ -935,8 +936,6 @@ async function openSettings() {
     setNote(String(err.message || err), "bad");
   }
   loadSkills();
-  loadModels();
-  loadBots();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -1007,7 +1006,6 @@ function wireSettings() {
       fillSettings(await api("/api/settings"));
       await refreshState();
       setNote("saved key cleared", "ok");
-      loadModels(); // the list came from that key; refresh so it reflects "no key"
     } catch (err) {
       setNote(String(err.message || err), "bad");
     }
@@ -1021,9 +1019,9 @@ function wireSettings() {
     }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && settingsOpen) {
-      e.preventDefault();
-      closeSettings();
+    if (e.key === "Escape") {
+      if (botsModalOpen) { e.preventDefault(); closeBotsModal(); return; }
+      if (settingsOpen) { e.preventDefault(); closeSettings(); return; }
     }
     if (e.key === "," && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -1731,6 +1729,27 @@ function wireBotMode() {
   });
 }
 
+/* ---- bots modal (topbar) ---- */
+let botsModalOpen = false;
+
+function openBotsModal() {
+  $("botsModal").hidden = false;
+  botsModalOpen = true;
+  loadBots();
+}
+
+function closeBotsModal() {
+  $("botsModal").hidden = true;
+  botsModalOpen = false;
+}
+
+function wireBotsModal() {
+  $("botsBtn").onclick = () => openBotsModal();
+  for (const el of document.querySelectorAll("[data-bots-close]")) {
+    el.addEventListener("click", () => closeBotsModal());
+  }
+}
+
 /* ----------------------------------------------------------------- @mention */
 
 let mentionOpen = false;
@@ -1899,6 +1918,7 @@ function boot() {
   wireSettings();
   wireSkills();
   wireBotMode();
+  wireBotsModal();
   wireMention();
   wireSideCollapse();
   loadBots();
