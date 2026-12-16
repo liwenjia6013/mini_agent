@@ -229,6 +229,23 @@ def skill_block(skills_dir: str = DEFAULT_SKILLS_DIR, state_path: str = DEFAULT_
     return "".join(parts).rstrip() + "\n"
 
 
+def skill_block_for(names, skills_dir: str = DEFAULT_SKILLS_DIR, state_path: str = DEFAULT_STATE_PATH) -> str:
+    """Injection block for exactly the named skills (name + description), ignoring the global
+    enabled state — used by group bots that each select their own skills."""
+    if not names:
+        return ""
+    by_name = {s["name"]: s for s in list_skills(skills_dir, state_path)}
+    parts = [INJECTION_HEADER]
+    for name in names:
+        s = by_name.get(name)
+        if s is None:
+            continue
+        parts.append(f"## {s['name']}\n{s['description']}\n\n")
+    if len(parts) == 1:  # header only: none of the requested skills exist
+        return ""
+    return "".join(parts).rstrip() + "\n"
+
+
 def enabled_names(skills_dir: str = DEFAULT_SKILLS_DIR, state_path: str = DEFAULT_STATE_PATH) -> list[str]:
     return [s["name"] for s in list_skills(skills_dir, state_path) if s["enabled"]]
 
@@ -475,10 +492,14 @@ def set_enabled(
 
 
 # --------------------------------------------------------------------- tool
-def create_skill_tool(skills_dir: str = DEFAULT_SKILLS_DIR) -> dict:
+def create_skill_tool(skills_dir: str = DEFAULT_SKILLS_DIR, allowed=None) -> dict:
+    allowed_set = None if allowed is None else {str(n).strip().lower() for n in allowed}
+
     def execute(args: dict, ctx) -> dict:
         name = str(args.get("name") or "").strip().lower()
         path = str(args.get("path") or "").strip() or None
+        if allowed_set is not None and name not in allowed_set:
+            return {"content": f"skill: 「{name}」不在你的可用 skill 里", "isError": True}
         try:
             result = read_skill(name, path, skills_dir)
         except SkillError as err:

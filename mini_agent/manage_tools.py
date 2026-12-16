@@ -10,8 +10,10 @@ These tools are ONLY for the main conversation agent. Group members must not rec
 from __future__ import annotations
 
 import json
+import os
 
 from . import groups as groups_mod
+from . import skills as skills_mod
 
 __all__ = ["build_manage_tools", "MANAGE_TOOL_NAMES"]
 
@@ -19,7 +21,13 @@ MANAGE_TOOL_NAMES = ("list_bots", "create_bot", "list_groups", "create_group")
 
 
 def _bot_summary(bot: dict) -> dict:
-    return {k: bot.get(k) for k in ("id", "name", "role", "color")}
+    return {
+        "id": bot.get("id"),
+        "name": bot.get("name"),
+        "role": bot.get("role"),
+        "color": bot.get("color"),
+        "skills": bot.get("skills") or [],
+    }
 
 
 def _group_summary(group, bots_by_id: dict) -> dict:
@@ -39,12 +47,29 @@ def _list_bots(args: dict, ctx, base_dir: str, group_synced) -> dict:
 
 
 def _create_bot(args: dict, ctx, base_dir: str, group_synced) -> dict:
+    skills_dir = os.path.join(base_dir, "skills")
+    state_path = os.path.join(base_dir, "skills-state.json")
+    skills = args.get("skills")
+    if skills is not None:
+        if not isinstance(skills, list):
+            return {"content": "创建 bot 失败：skills 必须是数组", "isError": True}
+        installed = {s["name"] for s in skills_mod.list_skills(skills_dir, state_path)}
+        cleaned: list[str] = []
+        for s in skills:
+            if not isinstance(s, str) or s.strip() not in installed:
+                available = "、".join(sorted(installed)) or "（无）"
+                return {"content": f"创建 bot 失败：未知 skill「{s}」。已安装：{available}", "isError": True}
+            if s.strip() not in cleaned:
+                cleaned.append(s.strip())
+        skills = cleaned
     body = {
         "name": args.get("name"),
         "role": args.get("role") or "",
         "system_prompt": args.get("system_prompt") or "",
         "color": args.get("color") if args.get("color") else None,
     }
+    if skills is not None:
+        body["skills"] = skills
     try:
         bot, _bots = groups_mod.upsert_bot(base_dir, body)
     except groups_mod.GroupError as err:
@@ -129,8 +154,8 @@ def build_manage_tools(base_dir: str, group_synced=None) -> list[dict]:
             "name": "create_bot",
             "description": (
                 "Create a new bot (chat member). name is required: 1-24 characters, no whitespace, "
-                "unique. role / system_prompt / color are optional. Call this when the user asks to "
-                "add a bot."
+                "unique. role / system_prompt / color / skills are optional. Call this when the user "
+                "asks to add a bot."
             ),
             "parameters": {
                 "type": "object",
@@ -139,6 +164,7 @@ def build_manage_tools(base_dir: str, group_synced=None) -> list[dict]:
                     "role": {"type": "string", "description": "short role label (optional)"},
                     "system_prompt": {"type": "string", "description": "persona / system prompt (optional)"},
                     "color": {"type": "string", "description": "palette color (optional)"},
+                    "skills": {"type": "array", "items": {"type": "string"}, "description": "skill names this bot may use (optional; must be already installed)"},
                 },
                 "required": ["name"],
             },

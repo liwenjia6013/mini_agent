@@ -19,6 +19,7 @@ import uuid
 
 from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
+from . import skills as skills_mod
 
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
 GROUP_ID_RE = re.compile(r"^g_[0-9a-f]{8}$")
@@ -84,6 +85,18 @@ def _pick_color(bots: list[dict]) -> str:
     return BOT_COLORS[len(bots) % len(BOT_COLORS)]
 
 
+def _normalize_skills(raw) -> list[str]:
+    """Dedupe keep-order list of skill-name strings; non-list -> []."""
+    if not isinstance(raw, list):
+        return []
+    seen: list[str] = []
+    for s in raw:
+        s = str(s).strip()
+        if s and s not in seen:
+            seen.append(s)
+    return seen
+
+
 def upsert_bot(base_dir: str, body: dict) -> tuple[dict, list[dict]]:
     """Create (no id) or update (id) a bot. Returns (bot, bots)."""
     bots = load_bots(base_dir)
@@ -96,6 +109,7 @@ def upsert_bot(base_dir: str, body: dict) -> tuple[dict, list[dict]]:
             "role": str(body.get("role") or "").strip(),
             "system_prompt": str(body.get("system_prompt") or ""),
             "color": body.get("color") if body.get("color") in BOT_COLORS else _pick_color(bots),
+            "skills": _normalize_skills(body.get("skills")),
             "created": time.time(),
         }
         bots.append(bot)
@@ -113,6 +127,8 @@ def upsert_bot(base_dir: str, body: dict) -> tuple[dict, list[dict]]:
             bot["system_prompt"] = str(body["system_prompt"] or "")
         if body.get("color") in BOT_COLORS:
             bot["color"] = body["color"]
+        if "skills" in body:
+            bot["skills"] = _normalize_skills(body["skills"])
     _save_bots(base_dir, bots)
     return bot, bots
 
@@ -177,15 +193,19 @@ def _group_preamble(bot: dict, member_names: dict) -> str:
     )
 
 
-def build_member_messages(bot: dict, member_names: dict, events: list[dict]) -> list[dict]:
+def build_member_messages(bot: dict, member_names: dict, events: list[dict], skill_block_text: str = "") -> list[dict]:
     """Rebuild one bot's view of the shared transcript (before the current user message).
 
-    bot: {id, name, role, system_prompt}. member_names: {bot_id: name}.
+    bot: {id, name, role, system_prompt, skills}. member_names: {bot_id: name}.
     events: group events up to (not including) the current user message.
+    skill_block_text: optional "# Available skills" block injected into the system prompt.
     Own speeches -> assistant; other members' -> user with a `[name] ` prefix.
     """
     persona = (bot.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
-    messages = [{"role": "system", "content": f"{persona}\n\n{_group_preamble(bot, member_names)}"}]
+    system = f"{persona}\n\n{_group_preamble(bot, member_names)}"
+    if skill_block_text:
+        system += "\n\n" + skill_block_text
+    messages = [{"role": "system", "content": system}]
 
     speaker = None
     buf: list[str] = []
@@ -364,17 +384,25 @@ class GroupSession:
     def _run_bot(self, bot: dict, member_names: dict, history: list[dict],
                  prompt: str, run_context: dict) -> str:
         """Run one member and return its final reply text (all text_delta joined)."""
+        bot_skills = [str(s) for s in (bot.get("skills") or [])]
+        skills_dir = os.path.join(self.base_dir, "skills")
+        skill_block_text = skills_mod.skill_block_for(bot_skills, skills_dir) if bot_skills else ""
+        # Filter out any global skill tool, then give this bot only its own (restricted) one.
+        tools = [t for t in run_context["tools"] if t.get("name") != "skill"]
+        if bot_skills:
+            tools.append(skills_mod.create_skill_tool(skills_dir, allowed=bot_skills))
+
         agent = Agent(
             model=run_context["model"],
             cwd=self.cwd,
             approve=self._approve,
             max_turns=int(run_context["max_turns"]),
             system_prompt=bot.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
-            tools=run_context["tools"],
+            tools=tools,
             context_window=int(run_context["context_window"]),
             summarize=bool(run_context["summarize"]),
         )
-        agent.messages = build_member_messages(bot, member_names, history)
+        agent.messages = build_member_messages(bot, member_names, history, skill_block_text)
         self._current_agent = agent
         text_parts: list[str] = []
         reply = ""

@@ -985,6 +985,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True})
 
     def _post_bots(self, body) -> None:
+        if "skills" in body:
+            raw = body["skills"]
+            if not isinstance(raw, list):
+                return self._json({"error": "skills 必须是数组", "code": "bad_skills"}, 400)
+            installed = {s["name"] for s in skills_mod.list_skills(_skills_dir(), _skills_state_path())}
+            cleaned: list[str] = []
+            for s in raw:
+                if not isinstance(s, str):
+                    return self._json({"error": "skills 元素必须是字符串", "code": "bad_skills"}, 400)
+                s = s.strip()
+                if s not in installed:
+                    return self._json({"error": f"未知 skill：{s}", "code": "bad_skills"}, 400)
+                if s not in cleaned:
+                    cleaned.append(s)
+            body = {**body, "skills": cleaned}
         try:
             bot, bots = groups_mod.upsert_bot(_groups_base(), body)
         except groups_mod.GroupError as err:

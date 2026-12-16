@@ -1284,6 +1284,7 @@ const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 let editingBotId = null;
 let editingBotColor = "blue";
+let editingBotSkills = [];
 
 /* ---- groups list (sidebar) ---- */
 function renderGroups(groups) {
@@ -1645,13 +1646,39 @@ async function loadBots() {
   if (state.mode === "group" && state.groupId) renderMembers(state.groupMembers);
 }
 
+function renderBotSkills() {
+  const box = $("botSkills");
+  box.textContent = "";
+  if (!skillsList.length) {
+    const empty = document.createElement("div");
+    empty.className = "bot-skills-empty";
+    empty.textContent = "还没有 skill，去设置里上传";
+    box.appendChild(empty);
+    return;
+  }
+  for (const s of skillsList) {
+    const label = document.createElement("label");
+    label.className = "tool-opt";
+    label.innerHTML = '<input type="checkbox"><span><b></b><i></i></span>';
+    const input = label.querySelector("input");
+    input.value = s.name;
+    input.checked = editingBotSkills.includes(s.name);
+    label.querySelector("b").textContent = s.name;
+    label.querySelector("i").textContent = s.description || "";
+    box.appendChild(label);
+  }
+}
+
 function openBotEditor(bot) {
   editingBotId = bot ? bot.id : null;
   editingBotColor = bot ? (bot.color || "blue") : "blue";
+  editingBotSkills = bot ? (bot.skills || []) : [];
   $("botName").value = bot ? bot.name : "";
   $("botRole").value = bot ? (bot.role || "") : "";
   $("botPrompt").value = bot ? (bot.system_prompt || "") : "";
   renderBotColors(editingBotColor);
+  renderBotSkills();
+  if (!skillsList.length) loadSkills().then(() => renderBotSkills());
   $("botEdit").hidden = false;
   $("botName").focus();
 }
@@ -1680,7 +1707,13 @@ function setBotNote(text, kind) {
 async function saveBot() {
   const name = $("botName").value.trim();
   if (!name) { setBotNote("名字不能为空", "bad"); return; }
-  const body = { name, role: $("botRole").value.trim(), system_prompt: $("botPrompt").value, color: editingBotColor };
+  const body = {
+    name,
+    role: $("botRole").value.trim(),
+    system_prompt: $("botPrompt").value,
+    color: editingBotColor,
+    skills: [...$("botSkills").querySelectorAll("input:checked")].map((i) => i.value),
+  };
   if (editingBotId) body.id = editingBotId;
   try {
     const data = await api("/api/bots", body);
