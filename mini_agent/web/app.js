@@ -14,11 +14,25 @@ const esc = (s) =>
   String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
 function inline(s) {
-  return s
-    .replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`)
+  // Extract inline code into placeholders first so the markdown rules below never
+  // touch code contents (a `**` inside backticks must stay literal).
+  const codes = [];
+  const body = String(s).replace(/`([^`]+)`/g, (_, c) => {
+    codes.push(`<code>${c}</code>`);
+    return `\u0000${codes.length - 1}\u0000`;
+  });
+  const out = body
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<em>$2</em>")
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, text, url) => {
+      // Only plain http(s)/mailto links are clickable; anything else (javascript:,
+      // data:, …) stays literal text so a model can't plant a scriptable link.
+      if (/^(https?:|mailto:)/i.test(url)) {
+        return `<a href="${url}" target="_blank" rel="noopener">${text}</a>`;
+      }
+      return `[${text}](${url})`;
+    });
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => codes[+i]);
 }
 
 // ponytail: hand-rolled markdown — no deps. Re-renders the whole block per delta, which
@@ -188,10 +202,33 @@ class TurnNode {
     this.textEl = null;
     this.textRaw = "";
     this.tools = new Map();
+    this.ctxEl = null;
   }
 
   endSpeaking() {
     if (this.live) { this.live.remove(); this.live = null; }
+  }
+
+  /** Context usage belongs to this turn's speaker — in a group every bot has its own context. */
+  setUsage(current, window) {
+    if (current == null || !window) return;
+    if (!this.ctxEl) {
+      this.ctxEl = document.createElement("div");
+      this.ctxEl.className = "ctxmeter turn-ctx";
+      this.ctxEl.innerHTML =
+        '<span class="ctx-bar"><span class="ctx-fill"></span></span><span class="ctx-text"></span>';
+      this.el.appendChild(this.ctxEl);
+    }
+    const percent = Math.min(100, Math.max(0, (current / window) * 100));
+    let pct;
+    if (percent <= 0) pct = "0%";
+    else if (percent < 1) pct = "<1%";
+    else pct = `${Math.round(percent)}%`;
+    this.ctxEl.dataset.level = percent < 60 ? "low" : percent < 80 ? "mid" : "high";
+    this.ctxEl.querySelector(".ctx-fill").style.width = `${percent}%`;
+    this.ctxEl.querySelector(".ctx-text").textContent = `${pct} · ${fmtTokens(current)}/${fmtTokens(window)}`;
+    this.ctxEl.title = `上下文占用 ${current} / ${window} tokens`;
+    scrollMaybe();
   }
 
   thinking(delta) {
@@ -202,9 +239,13 @@ class TurnNode {
       const head = document.createElement("button");
       head.className = "thinking-head";
       head.innerHTML = '<span class="spin"></span><span>Thinking</span><span class="thinking-preview"></span><span class="chev">▶</span>';
+      head.setAttribute("aria-expanded", "false");
       const body = document.createElement("div");
       body.className = "thinking-body";
-      head.onclick = () => wrap.classList.toggle("open");
+      head.onclick = () => {
+        const open = wrap.classList.toggle("open");
+        head.setAttribute("aria-expanded", String(open));
+      };
       wrap.append(head, body);
       this.el.appendChild(wrap);
       this.think = { wrap, head, body, raw: "" };
@@ -246,11 +287,15 @@ class TurnNode {
     const head = document.createElement("button");
     head.className = "tool-head";
     head.innerHTML = '<span class="tool-verb"></span><span class="tool-args"></span><span class="tool-meta">…</span><span class="tool-chev">▶</span>';
+    head.setAttribute("aria-expanded", "false");
     head.querySelector(".tool-verb").textContent = ev.name;
     head.querySelector(".tool-args").textContent = summarize(ev.name, ev.args);
     const body = document.createElement("div");
     body.className = "tool-body";
-    head.onclick = () => card.classList.toggle("open");
+    head.onclick = () => {
+      const open = card.classList.toggle("open");
+      head.setAttribute("aria-expanded", String(open));
+    };
     card.append(head, body);
     this.el.appendChild(card);
     this.tools.set(ev.callId, { card, body, meta: head.querySelector(".tool-meta"), t0: performance.now(), args: ev.args });
@@ -264,6 +309,8 @@ class TurnNode {
     tool.meta.textContent = `${ev.isError ? "error" : "ok"} · ${fmtMs(ms)}`;
     if (ev.isError) {
       tool.card.classList.add("err", "open");
+      const toolHead = tool.card.querySelector(".tool-head");
+      if (toolHead) toolHead.setAttribute("aria-expanded", "true");
       this.endThinking();
     }
 
@@ -341,11 +388,8 @@ function handleEvent(ev) {
     case "tool_end": view.current().toolEnd(ev); break;
     case "error": view.current().error(ev.message); break;
     case "context_trimmed": note(`[dropped ${ev.dropped} earlier messages to fit the context window]`); break;
-    case "context_usage": setContextMeter(ev.current_tokens, ev.window_tokens); break;
-    case "context_compressed":
-      setContextMeter(ev.after_tokens, ctxWindow);
-      note(compressionNote(ev));
-      break;
+    case "context_usage": view.current().setUsage(ev.current_tokens, ev.window_tokens); break;
+    case "context_compressed": note(compressionNote(ev)); break;
     case "agent_end":
       view.current().endThinking();
       view.reset();
@@ -378,7 +422,7 @@ function renderSessions(sessions) {
     row.setAttribute("aria-current", String(s.id === state.id));
     row.innerHTML =
       '<button class="session-main"><div class="session-title"></div><div class="session-meta"></div></button>' +
-      '<button class="session-del" title="Delete this chat">×</button>';
+      '<button class="session-del" title="Delete this chat" aria-label="删除这个会话">×</button>';
     row.querySelector(".session-title").textContent = s.title;
     row.querySelector(".session-meta").textContent = `${s.messages} msg${s.messages === 1 ? "" : "s"} · ${fmtTime(s.created)}${s.running ? " · running" : ""}`;
     row.querySelector(".session-main").onclick = () => {
@@ -442,14 +486,15 @@ async function switchWorkspace(path) {
   try {
     const data = await api("/api/workspace", { path: String(path || "") });
     closeStream(); // the stream belongs to a session in the old workspace
+    stopApprovalPolling();
+    closeGroupStream();
+    stopGroupApprovalPolling();
     openWorkspaceEditor(false);
     state.cwd = data.cwd;
     renderSessions(data.sessions || []);
     renderWorkspaceChips(data.workspaces || []);
-    $("cwd").textContent = data.cwd;
     $("cwdSide").textContent = data.cwd;
     $("cwdSide").title = `Switch workspace — ${data.cwd}`;
-    $("cwd").title = data.cwd;
     $("emptyCwd").textContent = data.cwd;
     const next = (data.sessions || [])[0];
     if (next) await openSession(next.id);
@@ -487,10 +532,8 @@ async function refreshState() {
   const data = await api("/api/state");
   state.cwd = data.cwd;
   state.model = data.model || state.model;
-  $("cwd").textContent = data.cwd;
   $("cwdSide").textContent = data.cwd;
   $("cwdSide").title = `Switch workspace — ${data.cwd}`;
-  $("cwd").title = data.cwd;
   renderWorkspaceChips(data.workspaces || []);
   $("model").textContent = state.model || "model";
   state.askShell = data.askShell !== false;
@@ -506,7 +549,16 @@ async function refreshState() {
 }
 
 async function openSession(id) {
-  const data = await api(`/api/session?id=${encodeURIComponent(id)}`);
+  let data;
+  try {
+    data = await api(`/api/session?id=${encodeURIComponent(id)}`);
+  } catch (err) {
+    note(`server: ${err.message || err}`);
+    const d = await refreshState().catch(() => null);
+    const next = d ? d.sessions.find((s) => s.id !== id) : null;
+    if (next) return openSession(next.id);
+    return;
+  }
   closeStream();
   stopApprovalPolling();
   closeGroupStream();
@@ -521,9 +573,6 @@ async function openSession(id) {
   chat.textContent = "";
   $("title").textContent = data.session.title;
   localStorage.setItem("mini-agent-session", id);
-  const ctx = data.session && data.session.context;
-  if (ctx) setContextMeter(ctx.current_tokens, ctx.window_tokens);
-  else setContextMeter(null, null);
   renderSessions(state.sessions.map((s) => (s.id === id ? data.session : s)));
 
   // Only the tail was sent. The rest is one click away rather than a second of blocking render.
@@ -572,8 +621,8 @@ function syncSendBtn() {
   sendBtn.classList.toggle("stop", busy);
   sendBtn.textContent = busy ? "■" : "↑";
   sendBtn.title = busy ? "Stop" : "Send (⏎)";
+  sendBtn.setAttribute("aria-label", busy ? "停止" : "发送");
   sendBtn.disabled = false;
-  $("status").textContent = busy ? "working…" : "ready";
 }
 
 function setBusy(busy) {
@@ -919,7 +968,6 @@ async function saveSettings() {
   try {
     const data = await api("/api/settings", settingsBody());
     fillSettings(data.settings);
-    if (data.settings && data.settings.context_window != null) setContextMeter(ctxCurrent, data.settings.context_window);
     await refreshState();
     setNote("saved · applies to this chat and every new one", "ok");
   } catch (err) {
@@ -1202,9 +1250,6 @@ function wireSkills() {
 
 /* ------------------------------------------------------- context compression */
 
-let ctxCurrent = null;
-let ctxWindow = null;
-
 function fmtTokens(n) {
   if (n == null || Number.isNaN(n)) return "";
   if (n < 1000) return String(Math.round(n));
@@ -1213,27 +1258,6 @@ function fmtTokens(n) {
     return `${v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, "")}k`;
   }
   return `${(n / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
-}
-
-function setContextMeter(current, window) {
-  if (current != null) ctxCurrent = current;
-  if (window != null) ctxWindow = window;
-  const meter = $("ctxMeter");
-  if (current == null || !window || (!state.id && !state.groupId)) {
-    meter.hidden = true;
-    return;
-  }
-  const percent = Math.min(100, Math.max(0, (current / window) * 100));
-  const level = percent < 60 ? "low" : percent < 80 ? "mid" : "high";
-  let pct;
-  if (percent <= 0) pct = "0%";
-  else if (percent < 1) pct = "<1%";
-  else pct = `${Math.round(percent)}%`;
-  meter.hidden = false;
-  meter.dataset.level = level;
-  $("ctxFill").style.width = `${percent}%`;
-  $("ctxText").textContent = `${pct} · ${fmtTokens(current)}/${fmtTokens(window)}`;
-  meter.title = `上下文占用 ${current} / ${window} tokens`;
 }
 
 function compressionNote(ev) {
@@ -1273,7 +1297,7 @@ function renderGroups(groups) {
     row.setAttribute("aria-current", String(state.mode === "group" && state.groupId === g.id));
     row.innerHTML =
       '<button class="group-main"><div class="group-title"></div><div class="group-meta"></div></button>' +
-      '<button class="group-del" title="删除这个群">×</button>';
+      '<button class="group-del" title="删除这个群" aria-label="删除这个群">×</button>';
     row.querySelector(".group-title").textContent = g.name;
     row.querySelector(".group-meta").innerHTML =
       `${g.members.length} 成员 · ${fmtTime(g.created)}${g.running ? '<span class="group-dot"></span>' : ""}`;
@@ -1390,7 +1414,7 @@ function handleGroupEvent(ev) {
     case "error": groupView.current()?.error(ev.message); break;
     case "context_trimmed": note(`[dropped ${ev.dropped} earlier messages to fit the context window]`); break;
     case "context_compressed": note(compressionNote(ev)); break;
-    case "context_usage": setContextMeter(ev.current_tokens, ev.window_tokens); break;
+    case "context_usage": groupView.current()?.setUsage(ev.current_tokens, ev.window_tokens); break;
     case "group_notice": note(ev.text); break;
     case "agent_end":
       groupView.current()?.endThinking();
@@ -1418,8 +1442,12 @@ function renderMembers(memberIds) {
 function mentionMember(name) {
   const token = `@${name}`;
   const cur = input.value;
-  if (cur.includes(token)) {
-    input.value = cur.split(token).join("").replace(/\s{2,}/g, " ").trim();
+  // Match on token boundaries so "@米" never corrupts "@米设".
+  const re = new RegExp(`(^|[\\s，。:：])${escapeRegExp(token)}(?![^\\s@，。:：])`, "g");
+  let found = false;
+  const replaced = cur.replace(re, (m, lead) => { found = true; return lead; });
+  if (found) {
+    input.value = replaced.replace(/\s{2,}/g, " ").trim();
   } else {
     input.value = (cur ? cur.replace(/\s*$/, "") + " " : "") + `${token} `;
   }
@@ -1456,7 +1484,16 @@ async function openGroup(id) {
   $("members").hidden = false;
   input.placeholder = "Message @成员 …";
   setGroupBusy(false);
-  const data = await api(`/api/groups/get?id=${encodeURIComponent(id)}`);
+  let data;
+  try {
+    data = await api(`/api/groups/get?id=${encodeURIComponent(id)}`);
+  } catch (err) {
+    note(`server: ${err.message || err}`);
+    const d = await refreshState().catch(() => null);
+    const next = d ? d.sessions[0] : null;
+    if (next) return openSession(next.id);
+    return;
+  }
   state.groupSeq = data.total;
   state.groupMembers = data.group.members || [];
   $("title").textContent = data.group.name;
@@ -1591,7 +1628,7 @@ function renderBots(bots) {
       `<div class="bot-desc">${esc(b.role || "")}</div>` +
       "</div>" +
       '<button class="bot-edit" title="编辑">✎</button>' +
-      '<button class="bot-del" title="删除">×</button>';
+      '<button class="bot-del" title="删除" aria-label="删除这个 bot">×</button>';
     item.querySelector(".bot-edit").onclick = () => openBotEditor(b);
     item.querySelector(".bot-del").onclick = () => deleteBot(b);
     box.appendChild(item);
@@ -1718,6 +1755,8 @@ function renderMention() {
   mentionCandidates.forEach((b, i) => {
     const item = document.createElement("div");
     item.className = "mention-item" + (i === mentionActive ? " sel" : "");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(i === mentionActive));
     item.innerHTML =
       `<span class="member-dot" style="background:${botColor(b.color)}"></span>` +
       `<span class="mention-name">${esc(b.name)}</span>` +

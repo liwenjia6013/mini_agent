@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 
+from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
 
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
@@ -35,16 +36,6 @@ class GroupError(Exception):
         self.message = message
         self.code = code
         self.status = status
-
-
-class Approval:
-    """A pending bash approval, signalled by the page via /api/groups/approve."""
-
-    def __init__(self, rid: str, command: str) -> None:
-        self.rid = rid
-        self.command = command
-        self.done = threading.Event()
-        self.allow = False
 
 
 # ------------------------------------------------------------------- bots
@@ -321,6 +312,8 @@ class GroupSession:
         """Kick a group turn off in the background. Returns False when one is already running."""
         if not self._run_slot.acquire(blocking=False):
             return False
+        # Dedupe keep-order (the route already dedupes; this guards direct callers too).
+        mentions = list(dict.fromkeys(mentions))
         self._running.set()
         self._abort.clear()
         # recorded here, not in the worker: the page subscribes after the POST returns and

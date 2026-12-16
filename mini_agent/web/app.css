@@ -364,12 +364,6 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .send:disabled { opacity: .35; cursor: default; }
 .send.stop { background: var(--danger); color: #fff; }
-.statusbar {
-  display: flex; gap: 6px; align-items: center; padding: 6px 4px 0;
-  font: 11px/1.5 var(--mono); color: var(--text-dim);
-}
-#cwd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dot { opacity: .5; }
 
 /* -------------------------------------------------------------------- drawer */
 .drawer { position: fixed; inset: 0; z-index: 40; display: flex; justify-content: flex-end; }
@@ -559,6 +553,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ctxmeter[data-level="mid"] .ctx-fill { background: var(--warn); }
 .ctxmeter[data-level="high"] { color: var(--danger); }
 .ctxmeter[data-level="high"] .ctx-fill { background: var(--danger); }
+/* one usage line per assistant turn — in a group every bot has its own context */
+.turn-ctx { margin: 6px 0 0; opacity: .92; }
 
 /* summarize checkbox hint */
 .check em { font: 400 11px/1.5 var(--ui); font-style: normal; color: var(--text-dim); }

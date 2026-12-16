@@ -7,9 +7,12 @@ import json
 import threading
 import urllib.error
 import urllib.request
+import uuid
 from typing import Iterator
 
 __all__ = ["normalize_base_url", "models_url", "list_models", "stream_chat", "build_tool_spec", "chat_once"]
+
+DEFAULT_REQUEST_TIMEOUT = 300  # seconds; the normal chat path never sets config["timeout"]
 
 
 def normalize_base_url(base_url: str) -> str:
@@ -141,7 +144,7 @@ def stream_chat(
     )
 
     try:
-        resp = urllib.request.urlopen(req, timeout=config.get("timeout") or 600)
+        resp = urllib.request.urlopen(req, timeout=config.get("timeout") or DEFAULT_REQUEST_TIMEOUT)
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", "replace")[:800]
         raise RuntimeError(f"LLM request failed: HTTP {err.code} {err.reason} — {detail}")
@@ -184,8 +187,8 @@ def stream_chat(
                 if raw_call.get("id"):
                     slot["id"] = raw_call["id"]
                 fn = raw_call.get("function") or {}
-                if fn.get("name"):
-                    slot["name"] += fn["name"]
+                if fn.get("name") and not slot["name"]:
+                    slot["name"] = fn["name"]
                 if fn.get("arguments"):
                     slot["args"] += fn["arguments"]
     finally:
@@ -201,7 +204,7 @@ def stream_chat(
         yield {
             "type": "tool_call",
             "tool_call": {
-                "id": slot["id"] or f"call_{idx}_{abs(hash(slot['name'])) % 100000}",
+                "id": slot["id"] or f"call_{uuid.uuid4().hex[:8]}",
                 "type": "function",
                 "function": {"name": slot["name"], "arguments": slot["args"] or "{}"},
             },
@@ -243,7 +246,7 @@ def chat_once(
         method="POST",
     )
     try:
-        resp = urllib.request.urlopen(req, timeout=config.get("timeout") or 600)
+        resp = urllib.request.urlopen(req, timeout=config.get("timeout") or DEFAULT_REQUEST_TIMEOUT)
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", "replace")[:800]
         raise RuntimeError(f"LLM request failed: HTTP {err.code} {err.reason} — {detail}")

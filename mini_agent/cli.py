@@ -66,6 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     cwd = os.getcwd()
     if "--cwd" in args:
         i = args.index("--cwd")
+        if i + 1 >= len(args):
+            raise SystemExit("missing value for --cwd")
         cwd = os.path.abspath(args[i + 1])
         del args[i : i + 2]
     prompt = " ".join(args).strip()

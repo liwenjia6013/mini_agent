@@ -236,5 +236,43 @@
 | 状态 | 条目 |
 |---|---|
 | 已复现/已验证 | CR-02（readread）、CR-15（IndexError）、CR-16（ValueError） |
-| 待验证 | CR-08（前端对空 levels 的容忍）、CR-10（zipfile 是否重校验 file_size）、CR-12（依赖编辑触发） |
+| 待验证（已随修复轮解决） | CR-08（levels 空 → 已修+补测）、CR-10（zip 实际字节 → 已修+补测）、CR-12（依赖编辑 → 已改描述） |
 | 静态读码结论（未复现） | 其余全部 |
+
+---
+
+## 修复状态（修复轮）
+
+> 修复轮分工：米开（后端/web/入口 19 条）、米设（前端 9 条）、米测（补回归测试，覆盖 CR-26/27 测试盲点）。**30 条全部已修，无待修。**
+
+| CR | 修复人 | 状态 | 回归测试 |
+|---|---|---|---|
+| CR-01 | 米开 | 已修（`web_server._is_loopback` 拒绝非回环） | `test_fixes.test_non_loopback_host_refused` |
+| CR-02 | 米开 | 已修（`name` 只赋值一次，args 仍累加） | `test_fixes.test_tool_call_name_not_duplicated_across_chunks` |
+| CR-03 | 米设 | 已修（markdown 链接 scheme 白名单） | 无前端自动化（见文末说明） |
+| CR-04 | 米设 | 已修（openGroup/openSession try/catch 兜底） | 无前端自动化 |
+| CR-05 | 米开 | 已修（`DEFAULT_REQUEST_TIMEOUT=300`） | `test_fixes.test_default_request_timeout` |
+| CR-06 | 米开 | 已修（兜底 id 用 `uuid4`） | `test_fixes.test_fallback_tool_call_id_is_uuid_hex_and_unique` |
+| CR-07 | 米开 | 已修（`_summarize` 返回 `(text, ok)`） | 既有 `test_context_compression` L2 摘要用例 |
+| CR-08 | 米开 | 已修（兜底截断补 `levels.append(1)`） | `test_fixes.test_fallback_truncate_levels_not_empty` |
+| CR-09 | 米开 | 已修（删 `Agent.reset()`） | 既有全量回归 |
+| CR-10 | 米开 | 已修（`_safe_extract` 按实际解压字节计数） | `test_fixes.test_safe_extract_counts_actual_bytes` |
+| CR-11 | 米开 | 已修（`start()` 入口 `dict.fromkeys` 去重） | `test_fixes.test_start_dedupes_mentions` |
+| CR-12 | 米开 | 已修（edit 描述改为「顺序应用」） | 无（纯文档/描述） |
+| CR-13 | 米开 | 已修（`_body` 校验 Content-Length + 16MB 上限） | `test_fixes.test_non_numeric_content_length_is_400` / `test_oversized_content_length_is_413` |
+| CR-14 | 米开 | 已修（`_known_workspaces` 迭代拿 `_sessions_lock`） | 既有 `/api/state` 用例（竞态难确定性测） |
+| CR-15 | 米开 | 已修（缺值 → `SystemExit` 友好消息） | `test_fixes.test_missing_arg_value_is_clean_exit` |
+| CR-16 | 米开 | 已修（`_opt_float`/`_opt_int` 非法值回退 None） | `test_fixes.test_model_config_tolerates_bad_env` |
+| CR-17 | 米开 | 已修（`.ps1` 缺失 OSError → RuntimeError） | `test_fixes.test_missing_picker_script_is_runtimeerror` |
+| CR-18 | 米开 | 已修（`subprocess.run` 加 `PICKER_TIMEOUT`，超时 → ""） | `test_fixes.test_picker_timeout_treated_as_cancel` |
+| CR-19~25 | 米设 | 已修（前端 inline 二次解析/mentionMember/aria/sendBtn/switchWorkspace/补全面板等） | 无前端自动化 |
+| CR-26 | 米测 | 已补测（入口参数/env 解析） | `test_fixes`（`EntryPointFixTest`） |
+| CR-27 | 米测 | 已补测（Linux picker 分支 / `_body` 异常） | `test_fixes`（`PickerFixTest` / `BodyValidationTest`） |
+| CR-28 | 米开 | 已修（新建 `approval.py`，web/groups 共用） | 既有 `test_web` / `test_groups` 审批用例 |
+| CR-29 | 米开 | 已修（do_GET/do_POST 路由分发表 + 私有方法） | 既有 `test_web` 全路由 |
+| CR-30 | 米开 | 已修（`config.model_from` 共享） | `test_fixes.test_model_config_*` |
+
+> 前端（CR-03/04/19-25）无前端测试框架，未加自动化用例（按要求不做假测试），以 `node --check` 通过 + 人工金路径冒烟留证（米设侧）。
+
+### 修复后全量结果（7 套）
+`test_mini_agent` 31 · `test_web` 28 · `test_skills` 52 · `test_context_compression` 24 · `test_models` 14 · `test_groups` 32 · `test_fixes` 16 = **197 项全绿**。

@@ -36,7 +36,8 @@ from .core import (
 )
 from .llm import list_models, stream_chat
 from .tools import TOOL_NAMES, build_tools
-from .config import model_config as _model_config
+from .config import model_config as _model_config, model_from as _model_from
+from .approval import Approval as _Approval
 from . import groups as groups_mod
 from . import skills as skills_mod
 
@@ -55,6 +56,7 @@ CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
 }
 APPROVAL_TIMEOUT = 600
+MAX_BODY_BYTES = 16 * 1024 * 1024  # cap on POST body (upload uses base64, not this path)
 SETTINGS_PATH = os.path.expanduser("~/.mini_agent/settings.json")
 SESSIONS_DIR = os.path.join(os.path.dirname(SETTINGS_PATH), "sessions")
 DEFAULT_MAX_TURNS = 40
@@ -110,10 +112,6 @@ def _save_settings(changes: dict) -> dict:
         json.dump(config, fh, indent=2, ensure_ascii=False)
     os.replace(tmp, SETTINGS_PATH)
     return config
-
-
-def _model_from(config: dict) -> dict:
-    return {k: config.get(k) for k in ("base_url", "api_key", "model", "temperature", "max_tokens")}
 
 
 def _settings_payload() -> dict:
@@ -300,14 +298,6 @@ def _apply_skills() -> None:
         sessions = list(_sessions.values())
     for session in sessions:
         _rebuild_agent_surface(session, base_prompt, base_tools)
-
-
-class _Approval:
-    def __init__(self, rid: str, command: str) -> None:
-        self.rid = rid
-        self.command = command
-        self.done = threading.Event()
-        self.allow = False
 
 
 # --------------------------------------------------------------- transcripts
@@ -714,10 +704,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+    def _body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._json({"error": "invalid Content-Length"}, 400)
+            return None
         if not length:
             return {}
+        if length > MAX_BODY_BYTES:
+            self._json({"error": "request body too large"}, 413)
+            return None
         try:
             payload = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
@@ -734,98 +731,113 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path in STATIC:
             return self._file(STATIC[url.path])
-        query = parse_qs(url.query)
+        handler = {
+            "/api/state": self._get_state,
+            "/api/settings": self._get_settings,
+            "/api/models": self._get_models,
+            "/api/session": self._get_session_route,
+            "/api/events": self._get_events,
+            "/api/approval": self._get_approval,
+            "/api/skills": self._get_skills,
+            "/api/skills/read": self._get_skills_read,
+            "/api/bots": self._get_bots,
+            "/api/groups": self._get_groups,
+            "/api/groups/get": self._get_group_get,
+            "/api/groups/events": self._get_group_events,
+            "/api/groups/approval": self._get_group_approval,
+        }.get(url.path)
+        if handler is None:
+            return self._json({"error": "not found"}, 404)
+        return handler(parse_qs(url.query))
 
-        if url.path == "/api/state":
-            return self._json(_state_payload())
+    def _get_state(self, query) -> None:
+        return self._json(_state_payload())
 
-        if url.path == "/api/settings":
-            return self._json(_settings_payload())
+    def _get_settings(self, query) -> None:
+        return self._json(_settings_payload())
 
-        if url.path == "/api/models":
-            # Read-only, and the answer is already fail-soft ({ok:false, error}) — the page
-            # shows a note instead of an exception, so a gateway without /models is not a bug.
-            return self._json(_available_models())
+    def _get_models(self, query) -> None:
+        # Read-only, and the answer is already fail-soft ({ok:false, error}) — the page
+        # shows a note instead of an exception, so a gateway without /models is not a bug.
+        return self._json(_available_models())
 
-        if url.path == "/api/session":
-            session = _get_session((query.get("id") or [""])[0])
-            if not session:
-                return self._json({"error": "no such session"}, 404)
-            # A long chat has tens of thousands of events; rendering all of them costs over a
-            # second in the browser for history nobody scrolls to. Send the tail, tell the page
-            # where it starts, and let it ask for everything (`tail=all`) on demand.
-            total = len(session.events)
-            want = (query.get("tail") or [""])[0]
-            if want == "all":
-                offset = 0
-            else:
-                try:
-                    limit = max(1, int(want))
-                except ValueError:
-                    limit = EVENT_TAIL
-                offset = max(0, total - limit)
-            return self._json({
-                "session": session.info(),
-                "events": session.events[offset:],
-                "offset": offset,
-                "total": total,
-            })
-
-        if url.path == "/api/events":
-            session = _get_session((query.get("session") or [""])[0])
-            if not session:
-                return self._json({"error": "no such session"}, 404)
-            return self._events(session, (query.get("since") or ["0"])[0])
-
-        if url.path == "/api/approval":
-            session = _get_session((query.get("session") or [""])[0])
-            request = session.approval if session else None
-            pending = {"rid": request.rid, "command": request.command} if request else None
-            return self._json({"approval": pending})
-
-        if url.path == "/api/skills":
-            return self._json({"skills": skills_mod.list_skills(_skills_dir(), _skills_state_path())})
-
-        if url.path == "/api/skills/read":
-            name = (query.get("name") or [""])[0]
-            path = (query.get("path") or [""])[0]
+    def _get_session_route(self, query) -> None:
+        session = _get_session((query.get("id") or [""])[0])
+        if not session:
+            return self._json({"error": "no such session"}, 404)
+        # A long chat has tens of thousands of events; rendering all of them costs over a
+        # second in the browser for history nobody scrolls to. Send the tail, tell the page
+        # where it starts, and let it ask for everything (`tail=all`) on demand.
+        total = len(session.events)
+        want = (query.get("tail") or [""])[0]
+        if want == "all":
+            offset = 0
+        else:
             try:
-                result = skills_mod.read_skill(name, path or None, _skills_dir())
-            except skills_mod.SkillError as err:
-                return self._json_skill_error(err)
-            return self._json({"ok": True, "name": result["name"], "path": result["path"], "content": result["content"]})
+                limit = max(1, int(want))
+            except ValueError:
+                limit = EVENT_TAIL
+            offset = max(0, total - limit)
+        return self._json({
+            "session": session.info(),
+            "events": session.events[offset:],
+            "offset": offset,
+            "total": total,
+        })
 
-        if url.path == "/api/bots":
-            return self._json({"bots": groups_mod.load_bots(_groups_base())})
+    def _get_events(self, query) -> None:
+        session = _get_session((query.get("session") or [""])[0])
+        if not session:
+            return self._json({"error": "no such session"}, 404)
+        return self._events(session, (query.get("since") or ["0"])[0])
 
-        if url.path == "/api/groups":
-            with _groups_lock:
-                live_infos = [g.info() for g in _groups.values()]
-            live_ids = {i["id"] for i in live_infos}
-            infos = live_infos + [meta for gid, meta in _groups_meta.items() if gid not in live_ids]
-            infos = [i for i in infos if _same_dir(i.get("cwd", ""), _workspace)]
-            infos.sort(key=lambda i: i.get("created", 0), reverse=True)
-            return self._json({"groups": infos})
+    def _get_approval(self, query) -> None:
+        session = _get_session((query.get("session") or [""])[0])
+        request = session.approval if session else None
+        pending = {"rid": request.rid, "command": request.command} if request else None
+        return self._json({"approval": pending})
 
-        if url.path == "/api/groups/get":
-            group = _get_group((query.get("id") or [""])[0])
-            if not group:
-                return self._json({"error": "no such group"}, 404)
-            return self._json({"group": group.info(), "events": group.events, "total": len(group.events)})
+    def _get_skills(self, query) -> None:
+        return self._json({"skills": skills_mod.list_skills(_skills_dir(), _skills_state_path())})
 
-        if url.path == "/api/groups/events":
-            group = _get_group((query.get("group") or [""])[0])
-            if not group:
-                return self._json({"error": "no such group"}, 404)
-            return self._stream(group.events, group.is_running, (query.get("since") or ["0"])[0])
+    def _get_skills_read(self, query) -> None:
+        name = (query.get("name") or [""])[0]
+        path = (query.get("path") or [""])[0]
+        try:
+            result = skills_mod.read_skill(name, path or None, _skills_dir())
+        except skills_mod.SkillError as err:
+            return self._json_skill_error(err)
+        return self._json({"ok": True, "name": result["name"], "path": result["path"], "content": result["content"]})
 
-        if url.path == "/api/groups/approval":
-            group = _get_group((query.get("group") or [""])[0])
-            request = group.approval if group else None
-            pending = {"rid": request.rid, "command": request.command} if request else None
-            return self._json({"approval": pending})
+    def _get_bots(self, query) -> None:
+        return self._json({"bots": groups_mod.load_bots(_groups_base())})
 
-        return self._json({"error": "not found"}, 404)
+    def _get_groups(self, query) -> None:
+        with _groups_lock:
+            live_infos = [g.info() for g in _groups.values()]
+        live_ids = {i["id"] for i in live_infos}
+        infos = live_infos + [meta for gid, meta in _groups_meta.items() if gid not in live_ids]
+        infos = [i for i in infos if _same_dir(i.get("cwd", ""), _workspace)]
+        infos.sort(key=lambda i: i.get("created", 0), reverse=True)
+        return self._json({"groups": infos})
+
+    def _get_group_get(self, query) -> None:
+        group = _get_group((query.get("id") or [""])[0])
+        if not group:
+            return self._json({"error": "no such group"}, 404)
+        return self._json({"group": group.info(), "events": group.events, "total": len(group.events)})
+
+    def _get_group_events(self, query) -> None:
+        group = _get_group((query.get("group") or [""])[0])
+        if not group:
+            return self._json({"error": "no such group"}, 404)
+        return self._stream(group.events, group.is_running, (query.get("since") or ["0"])[0])
+
+    def _get_group_approval(self, query) -> None:
+        group = _get_group((query.get("group") or [""])[0])
+        request = group.approval if group else None
+        pending = {"rid": request.rid, "command": request.command} if request else None
+        return self._json({"approval": pending})
 
     # ------------------------------------------------------------------- POST
     def do_POST(self):  # noqa: N802
@@ -836,136 +848,30 @@ class Handler(BaseHTTPRequestHandler):
 
         url = urlparse(self.path)
         body = self._body()
+        if body is None:
+            return
 
-        if url.path == "/api/sessions":
-            cwd = os.path.abspath(body.get("cwd") or _workspace)
-            session = _new_session(cwd)
-            return self._json({"session": session.info()}, 201)
-
-        if url.path == "/api/workspace/pick":
-            if not _pick_lock.acquire(blocking=False):
-                return self._json({"error": "a folder chooser is already open"}, 409)
-            try:
-                path = _pick_folder()
-            except RuntimeError as err:
-                return self._json({"error": str(err)}, 501)
-            finally:
-                _pick_lock.release()
-            # Cancel is a normal answer, not an error: the page just leaves the box alone
-            return self._json({"path": path} if path else {"cancelled": True})
-
-        if url.path == "/api/workspace":
-            try:
-                _load_workspace(body.get("path") or "")
-            except (ValueError, OSError) as err:
-                return self._json({"error": str(err)}, 400)
-            _open_initial_session()  # land in that workspace's newest chat, or a blank one
-            return self._json(_state_payload())
-
-        if url.path == "/api/chat":
-            return self._chat(body)
-
-        if url.path == "/api/settings":
-            try:
-                changes = _clean_changes(body)
-            except (TypeError, ValueError) as err:
-                return self._json({"error": str(err) or "invalid settings"}, 400)
-            _save_settings(changes)
-            _apply_settings()
-            return self._json({"ok": True, "settings": _settings_payload()})
-
-        if url.path == "/api/settings/test":
-            return self._json(_test_settings())
-
-        if url.path == "/api/skills/upload":
-            try:
-                data_b64 = body.get("zip")
-                if not isinstance(data_b64, str) or not data_b64:
-                    raise skills_mod.SkillError("缺少 zip 内容", "not_zip")
-                try:
-                    raw = base64.b64decode(data_b64, validate=False)
-                except (binascii.Error, ValueError):
-                    raise skills_mod.SkillError("zip base64 解码失败", "not_zip")
-                skill = skills_mod.install_zip(raw, bool(body.get("overwrite")), _skills_dir(), _skills_state_path())
-            except skills_mod.SkillError as err:
-                return self._json_skill_error(err)
-            _apply_skills()
-            return self._json({"ok": True, "skill": skill}, 201)
-
-        if url.path == "/api/skills/enable":
-            try:
-                skills = skills_mod.set_enabled(
-                    str(body.get("name") or ""), bool(body.get("enabled")), _skills_dir(), _skills_state_path()
-                )
-            except skills_mod.SkillError as err:
-                return self._json_skill_error(err)
-            _apply_skills()
-            return self._json({"ok": True, "skills": skills})
-
-        if url.path == "/api/skills/delete":
-            try:
-                skills_mod.delete_skill(str(body.get("name") or ""), _skills_dir(), _skills_state_path())
-            except skills_mod.SkillError as err:
-                return self._json_skill_error(err)
-            _apply_skills()
-            return self._json({"ok": True})
-
-        if url.path == "/api/bots":
-            try:
-                bot, bots = groups_mod.upsert_bot(_groups_base(), body)
-            except groups_mod.GroupError as err:
-                return self._group_error(err)
-            return self._json({"ok": True, "bot": bot, "bots": bots})
-
-        if url.path == "/api/bots/delete":
-            try:
-                bots = groups_mod.delete_bot(_groups_base(), body.get("id"))
-            except groups_mod.GroupError as err:
-                return self._group_error(err)
-            return self._json({"ok": True, "bots": bots})
-
-        if url.path == "/api/groups":
-            try:
-                group = _new_group(body.get("name"), body.get("members"), _workspace)
-            except groups_mod.GroupError as err:
-                return self._group_error(err)
-            return self._json({"ok": True, "group": group.info()}, 201)
-
-        if url.path == "/api/groups/update":
-            try:
-                group = groups_mod.update_group(_groups_base(), body.get("id"),
-                                                body.get("name"), body.get("members"))
-            except groups_mod.GroupError as err:
-                return self._group_error(err)
-            with _groups_lock:
-                _groups[group.id] = group
-            return self._json({"ok": True, "group": group.info()})
-
-        if url.path == "/api/groups/delete":
-            if not _delete_group(body.get("id")):
-                return self._json({"error": "no such group"}, 404)
-            return self._json({"ok": True})
-
-        if url.path == "/api/groups/chat":
-            return self._group_chat(body)
-
-        if url.path == "/api/groups/approve":
-            group = _get_group(body.get("group"))
-            if not group:
-                return self._json({"error": "no such group"}, 404)
-            request = group.approval
-            if request and request.rid == body.get("rid") and not request.done.is_set():
-                request.allow = bool(body.get("allow"))
-                request.done.set()
-                return self._json({"ok": True})
-            return self._json({"ok": False, "error": "stale approval"}, 409)
-
-        if url.path == "/api/groups/abort":
-            group = _get_group(body.get("group"))
-            if not group:
-                return self._json({"error": "no such group"}, 404)
-            group.abort()
-            return self._json({"ok": True})
+        handler = {
+            "/api/sessions": self._post_sessions,
+            "/api/workspace/pick": self._post_workspace_pick,
+            "/api/workspace": self._post_workspace,
+            "/api/chat": self._chat,
+            "/api/settings": self._post_settings,
+            "/api/settings/test": self._post_settings_test,
+            "/api/skills/upload": self._post_skills_upload,
+            "/api/skills/enable": self._post_skills_enable,
+            "/api/skills/delete": self._post_skills_delete,
+            "/api/bots": self._post_bots,
+            "/api/bots/delete": self._post_bots_delete,
+            "/api/groups": self._post_groups,
+            "/api/groups/update": self._post_groups_update,
+            "/api/groups/delete": self._post_groups_delete,
+            "/api/groups/chat": self._group_chat,
+            "/api/groups/approve": self._post_groups_approve,
+            "/api/groups/abort": self._post_groups_abort,
+        }.get(url.path)
+        if handler is not None:
+            return handler(body)
 
         session = _get_session(body.get("session"))
         if not session:
@@ -991,6 +897,130 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "stale approval"}, 409)
 
         return self._json({"error": "not found"}, 404)
+
+    def _post_sessions(self, body) -> None:
+        cwd = os.path.abspath(body.get("cwd") or _workspace)
+        session = _new_session(cwd)
+        return self._json({"session": session.info()}, 201)
+
+    def _post_workspace_pick(self, body) -> None:
+        if not _pick_lock.acquire(blocking=False):
+            return self._json({"error": "a folder chooser is already open"}, 409)
+        try:
+            path = _pick_folder()
+        except RuntimeError as err:
+            return self._json({"error": str(err)}, 501)
+        finally:
+            _pick_lock.release()
+        # Cancel is a normal answer, not an error: the page just leaves the box alone
+        return self._json({"path": path} if path else {"cancelled": True})
+
+    def _post_workspace(self, body) -> None:
+        try:
+            _load_workspace(body.get("path") or "")
+        except (ValueError, OSError) as err:
+            return self._json({"error": str(err)}, 400)
+        _open_initial_session()  # land in that workspace's newest chat, or a blank one
+        return self._json(_state_payload())
+
+    def _post_settings(self, body) -> None:
+        try:
+            changes = _clean_changes(body)
+        except (TypeError, ValueError) as err:
+            return self._json({"error": str(err) or "invalid settings"}, 400)
+        _save_settings(changes)
+        _apply_settings()
+        return self._json({"ok": True, "settings": _settings_payload()})
+
+    def _post_settings_test(self, body) -> None:
+        return self._json(_test_settings())
+
+    def _post_skills_upload(self, body) -> None:
+        try:
+            data_b64 = body.get("zip")
+            if not isinstance(data_b64, str) or not data_b64:
+                raise skills_mod.SkillError("缺少 zip 内容", "not_zip")
+            try:
+                raw = base64.b64decode(data_b64, validate=False)
+            except (binascii.Error, ValueError):
+                raise skills_mod.SkillError("zip base64 解码失败", "not_zip")
+            skill = skills_mod.install_zip(raw, bool(body.get("overwrite")), _skills_dir(), _skills_state_path())
+        except skills_mod.SkillError as err:
+            return self._json_skill_error(err)
+        _apply_skills()
+        return self._json({"ok": True, "skill": skill}, 201)
+
+    def _post_skills_enable(self, body) -> None:
+        try:
+            skills = skills_mod.set_enabled(
+                str(body.get("name") or ""), bool(body.get("enabled")), _skills_dir(), _skills_state_path()
+            )
+        except skills_mod.SkillError as err:
+            return self._json_skill_error(err)
+        _apply_skills()
+        return self._json({"ok": True, "skills": skills})
+
+    def _post_skills_delete(self, body) -> None:
+        try:
+            skills_mod.delete_skill(str(body.get("name") or ""), _skills_dir(), _skills_state_path())
+        except skills_mod.SkillError as err:
+            return self._json_skill_error(err)
+        _apply_skills()
+        return self._json({"ok": True})
+
+    def _post_bots(self, body) -> None:
+        try:
+            bot, bots = groups_mod.upsert_bot(_groups_base(), body)
+        except groups_mod.GroupError as err:
+            return self._group_error(err)
+        return self._json({"ok": True, "bot": bot, "bots": bots})
+
+    def _post_bots_delete(self, body) -> None:
+        try:
+            bots = groups_mod.delete_bot(_groups_base(), body.get("id"))
+        except groups_mod.GroupError as err:
+            return self._group_error(err)
+        return self._json({"ok": True, "bots": bots})
+
+    def _post_groups(self, body) -> None:
+        try:
+            group = _new_group(body.get("name"), body.get("members"), _workspace)
+        except groups_mod.GroupError as err:
+            return self._group_error(err)
+        return self._json({"ok": True, "group": group.info()}, 201)
+
+    def _post_groups_update(self, body) -> None:
+        try:
+            group = groups_mod.update_group(_groups_base(), body.get("id"),
+                                            body.get("name"), body.get("members"))
+        except groups_mod.GroupError as err:
+            return self._group_error(err)
+        with _groups_lock:
+            _groups[group.id] = group
+        return self._json({"ok": True, "group": group.info()})
+
+    def _post_groups_delete(self, body) -> None:
+        if not _delete_group(body.get("id")):
+            return self._json({"error": "no such group"}, 404)
+        return self._json({"ok": True})
+
+    def _post_groups_approve(self, body) -> None:
+        group = _get_group(body.get("group"))
+        if not group:
+            return self._json({"error": "no such group"}, 404)
+        request = group.approval
+        if request and request.rid == body.get("rid") and not request.done.is_set():
+            request.allow = bool(body.get("allow"))
+            request.done.set()
+            return self._json({"ok": True})
+        return self._json({"ok": False, "error": "stale approval"}, 409)
+
+    def _post_groups_abort(self, body) -> None:
+        group = _get_group(body.get("group"))
+        if not group:
+            return self._json({"error": "no such group"}, 404)
+        group.abort()
+        return self._json({"ok": True})
 
     # ------------------------------------------------------------------- chat
     def _chat(self, body: dict) -> None:
@@ -1097,14 +1127,18 @@ def _open_initial_session() -> Session:
 
 
 _pick_lock = threading.Lock()
+PICKER_TIMEOUT = 600  # seconds before a hung OS dialog is treated as cancel
 
 
 def _windows_picker_script() -> str:
     """The Windows folder-picker body, kept in web/pick_folder.ps1 so it can be run standalone
     (pwsh -File / powershell -File). Read at call time, not import time, so a frozen build reads
     the bundled copy from WEB_DIR."""
-    with open(os.path.join(WEB_DIR, "pick_folder.ps1"), encoding="utf-8") as fh:
-        return fh.read()
+    try:
+        with open(os.path.join(WEB_DIR, "pick_folder.ps1"), encoding="utf-8") as fh:
+            return fh.read()
+    except OSError as err:
+        raise RuntimeError(f"unable to read the folder picker script: {err}") from None
 
 
 def _windows_shell() -> str:
@@ -1134,10 +1168,13 @@ def _pick_folder() -> str:
     form cannot pop dialogs on the user's desktop.
     """
     if sys.platform == "darwin":
-        proc = subprocess.run(
-            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a workspace")'],
-            capture_output=True, text=True,
-        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a workspace")'],
+                capture_output=True, text=True, timeout=PICKER_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return ""  # the dialog hung open; treat as cancel so the pick lock is released
         if proc.returncode != 0:
             # -128 is the user pressing Cancel; it is not a failure worth reporting
             if "-128" in proc.stderr or "User canceled" in proc.stderr:
@@ -1154,8 +1191,11 @@ def _pick_folder() -> str:
         # invisible TopMost owner (z-order) and base64(UTF-8) output (BOM / code-page safe).
         shell = _windows_shell()
         script = _windows_picker_script()
-        proc = subprocess.run([shell, "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", script],
-                              capture_output=True, text=True, errors="replace")
+        try:
+            proc = subprocess.run([shell, "-NoProfile", "-Sta", "-WindowStyle", "Hidden", "-Command", script],
+                                  capture_output=True, text=True, errors="replace", timeout=PICKER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return ""  # the dialog hung open; treat as cancel so the pick lock is released
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[:300] or "folder chooser failed")
         encoded = proc.stdout.strip()
@@ -1174,7 +1214,10 @@ def _pick_folder() -> str:
     for argv in (["zenity", "--file-selection", "--directory", "--title=Choose a workspace"],
                  ["kdialog", "--getexistingdirectory", os.path.expanduser("~")]):
         if shutil.which(argv[0]):
-            proc = subprocess.run(argv, capture_output=True, text=True)
+            try:
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=PICKER_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                return ""  # the dialog hung open; treat as cancel so the pick lock is released
             if proc.returncode != 0:  # zenity exits 1 on Cancel
                 return ""
             return proc.stdout.strip()
@@ -1219,8 +1262,10 @@ def _known_workspaces() -> list[str]:
     Without this, switching away leaves the previous path nowhere in the UI and you have to
     retype it from memory.
     """
+    with _sessions_lock:
+        sessions_info = [s.info() for s in _sessions.values()]
     seen: dict[str, float] = {}
-    for entry in [s.info() for s in _sessions.values()] + list(_disk_meta.values()):
+    for entry in sessions_info + list(_disk_meta.values()):
         cwd = entry.get("cwd")
         if cwd:
             seen[cwd] = max(seen.get(cwd, 0.0), float(entry.get("created") or 0.0))

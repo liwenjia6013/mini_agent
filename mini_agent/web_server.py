@@ -20,9 +20,21 @@ from . import web as _web
 
 __all__ = ["serve", "main"]
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_loopback(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
 
 def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> ThreadingHTTPServer:
     """Start the UI server; returns it so callers (and tests) can shut it down."""
+    if not _is_loopback(host):
+        raise SystemExit(
+            f"refusing to bind to non-loopback host {host!r}: the web UI has no authentication, "
+            f"so exposing it beyond this machine would let anyone on the network run commands. "
+            f"Use 127.0.0.1 or localhost."
+        )
     _web._load_workspace(cwd or _web._workspace)
     _web._scan_sessions()
     _web._scan_groups()
@@ -41,6 +53,8 @@ def main(argv: list[str] | None = None) -> int:
     def take(flag: str, default: str) -> str:
         if flag in args:
             i = args.index(flag)
+            if i + 1 >= len(args):
+                raise SystemExit(f"missing value for {flag}")
             value = args[i + 1]
             del args[i : i + 2]
             return value

@@ -215,8 +215,8 @@ class Agent:
         self.messages[best_idx]["content"] = f"{head}\n{_HEADER_TRUNCATED.format(n=omitted)}\n{tail}"
         return True
 
-    def _summarize(self, l2_messages: list[dict]) -> str:
-        """Rolling LLM summary of the oldest zone; any failure falls back to deterministic fold."""
+    def _summarize(self, l2_messages: list[dict]) -> tuple[str, bool]:
+        """Rolling LLM summary of the oldest zone. Returns (text, ok); any failure folds."""
         try:
             from .llm import chat_once
 
@@ -229,9 +229,9 @@ class Agent:
             summary = (summary or "").strip()
             if not summary:
                 raise RuntimeError("empty summary")
-            return _HEADER_SUMMARY + summary
+            return _HEADER_SUMMARY + summary, True
         except Exception:  # noqa: BLE001 - a summary must never break the run
-            return _HEADER_FOLDED
+            return _HEADER_FOLDED, False
 
     def _compress_context(self) -> dict | None:
         """Three-level compression when occupancy passes the trigger ratio.
@@ -280,10 +280,10 @@ class Agent:
         if cut1 > 1:
             l2_messages = self.messages[1:cut1]
             if self.summarize and self.model.get("api_key"):
-                summary = self._summarize(l2_messages)
-                summarized = not summary.startswith(_HEADER_FOLDED)
+                summary, summarized = self._summarize(l2_messages)
             else:
                 summary = _HEADER_FOLDED
+                summarized = False
             new_messages.append({"role": "user", "content": summary})
             levels.append(2)
 
@@ -302,7 +302,8 @@ class Agent:
 
         # Fallback: still over the target — cut the single largest message.
         if estimate_messages_tokens(self.messages) > int(window * TARGET_RATIO):
-            self._truncate_largest()
+            if self._truncate_largest() and 1 not in levels:
+                levels.append(1)
 
         after = estimate_messages_tokens(self.messages)
         return {
@@ -321,13 +322,6 @@ class Agent:
             "current_tokens": estimate_messages_tokens(self.messages),
             "window_tokens": int(self.context_window),
         }
-
-    def reset(self) -> None:
-        """Stop any run and drop the conversation, keeping the system prompt."""
-        self._abort.set()
-        self._abort = threading.Event()
-        del self.messages[1:]
-        self._running = False
 
     def run(self, user_input: str) -> Iterator[dict]:
         """Add a user message and yield agent events until the model stops using tools."""

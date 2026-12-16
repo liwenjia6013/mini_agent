@@ -305,6 +305,7 @@ def _chmod_tree(root: str) -> None:
 
 def _safe_extract(zf: zipfile.ZipFile, dest: str) -> None:
     dest_real = os.path.realpath(dest)
+    total_written = 0
     for info in zf.infolist():
         # Windows zip tools write `\` as the separator; normalise before the name ever
         # touches a filesystem path, so POSIX and Windows agree on the layout.
@@ -320,8 +321,21 @@ def _safe_extract(zf: zipfile.ZipFile, dest: str) -> None:
             os.makedirs(target, exist_ok=True)
         else:
             os.makedirs(os.path.dirname(target), exist_ok=True)
+            written = 0
             with zf.open(info) as src, open(target, "wb") as out:
-                shutil.copyfileobj(src, out)
+                # Bound the actual decompressed bytes, not just the header-declared
+                # file_size (a forged header could lie about it).
+                while True:
+                    chunk = src.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    total_written += len(chunk)
+                    if written > MAX_FILE_SIZE:
+                        raise SkillError(f"单个文件超过 {MAX_FILE_SIZE // (1024 * 1024)}MB 上限", "too_large")
+                    if total_written > MAX_TOTAL_SIZE:
+                        raise SkillError(f"解压后总大小超过 {MAX_TOTAL_SIZE // (1024 * 1024)}MB 上限", "too_large")
+                    out.write(chunk)
 
 
 def install_zip(

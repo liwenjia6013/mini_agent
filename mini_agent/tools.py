@@ -182,8 +182,8 @@ def create_edit_tool() -> dict:
         "name": "edit",
         "description": (
             "Targeted in-place replacement inside an existing file. Each oldText must match the original file "
-            "exactly and uniquely; all edits in one call are applied against the original content, so they must "
-            "not overlap."
+            "exactly and uniquely; all edits in one call are applied in order, each against the result of the "
+            "previous one, so they must not overlap."
         ),
         "parameters": {
             "type": "object",
