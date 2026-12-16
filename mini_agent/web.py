@@ -39,6 +39,7 @@ from .tools import TOOL_NAMES, build_tools
 from .config import model_config as _model_config, model_from as _model_from
 from .approval import Approval as _Approval
 from . import groups as groups_mod
+from . import manage_tools as manage_tools_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -280,11 +281,26 @@ def _effective_tools(base: list[dict]) -> list[dict]:
     return skills_mod.effective_tools(base, _skills_dir(), _skills_state_path())
 
 
+def _register_group(group) -> None:
+    """Put a freshly created group into the live registry so /api/groups shows it now."""
+    with _groups_lock:
+        _groups[group.id] = group
+
+
+def _manage_tools() -> list[dict]:
+    return manage_tools_mod.build_manage_tools(_groups_base(), _register_group)
+
+
+def _session_tools(base_tools: list[dict]) -> list[dict]:
+    """The main (single-chat) agent's tool surface: base + skill tool + manage tools."""
+    return _effective_tools(base_tools) + _manage_tools()
+
+
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
     """Recompose the system prompt and tool list. A running turn picks the new value up
     on its next model call — the run itself is never interrupted."""
     session.agent.system_prompt = base_prompt
-    session.agent.use_tools(_effective_tools(base_tools))
+    session.agent.use_tools(_session_tools(base_tools))
     if session.agent.messages:
         session.agent.messages[0]["content"] = _effective_prompt(base_prompt)
 
@@ -351,7 +367,7 @@ class Session:
             approve=self._approve,
             max_turns=int(config["max_turns"]),
             system_prompt=_effective_prompt(config["system_prompt"]),
-            tools=_effective_tools(build_tools(config["tools"])),
+            tools=_session_tools(build_tools(config["tools"])),
             context_window=int(config["context_window"]),
             summarize=bool(config["summarize"]),
         )

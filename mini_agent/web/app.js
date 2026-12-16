@@ -543,6 +543,7 @@ async function refreshState() {
   $("emptyCwd").textContent = data.cwd;
   renderSessions(data.sessions);
   loadGroups();
+  loadBots();
   const current = data.sessions.find((s) => s.id === state.id);
   if (current) $("title").textContent = current.title;
   return data;

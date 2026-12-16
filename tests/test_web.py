@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
 from mini_agent import build_tools, web, web_server  # noqa: E402
+from mini_agent.manage_tools import MANAGE_TOOL_NAMES  # noqa: E402
 
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 
@@ -624,8 +625,9 @@ class WebTest(unittest.TestCase):
         _post(self.port, "/api/settings", {"tools": ["read", "bash"]})
         self.assertEqual(_post(self.port, "/api/settings", {"tools": ["read"]})[1]["settings"]["tools"], ["read"])
 
-        # the live session's agent lost write/edit...
-        self.assertEqual([t["name"] for t in self.explicit.agent.tools], ["read"])
+        # the live session's agent lost write/edit (manage tools are always present)
+        base = [t["name"] for t in self.explicit.agent.tools if t["name"] not in MANAGE_TOOL_NAMES]
+        self.assertEqual(base, ["read"])
         # ...and the next request actually carries only that tool
         self.explicit.agent.use_tools(build_tools(["read", "bash"]))
         list(self.explicit.agent.run("hi"))
@@ -642,7 +644,8 @@ class WebTest(unittest.TestCase):
         self.assertEqual(_post(self.port, "/api/settings", {"tools": "read"})[0], 400)
         self.assertEqual(_post(self.port, "/api/settings", {"tools": ["read", "rm-rf"]})[0], 400)
         self.assertEqual(_post(self.port, "/api/settings", {"tools": []})[1]["settings"]["tools"], [])
-        self.assertEqual(self.explicit.agent.tools, [])
+        base = [t for t in self.explicit.agent.tools if t["name"] not in MANAGE_TOOL_NAMES]
+        self.assertEqual(base, [])
 
     def test_settings_test_endpoint_uses_the_saved_config(self):
         _post(self.port, "/api/settings", {"clearKey": True})
