@@ -1636,6 +1636,32 @@ function renderBots(bots) {
   }
 }
 
+function renderSideBots() {
+  const box = $("sideBots");
+  box.textContent = "";
+  if (!state.bots.length) {
+    const empty = document.createElement("div");
+    empty.className = "side-bots-empty";
+    empty.textContent = "还没有 bot";
+    box.appendChild(empty);
+    return;
+  }
+  for (const b of state.bots) {
+    const item = document.createElement("button");
+    item.className = "side-bot";
+    item.type = "button";
+    item.innerHTML =
+      `<span class="member-dot" style="background:${botColor(b.color)}"></span>` +
+      '<span class="side-bot-main">' +
+      `<span class="side-bot-name">${esc(b.name)}</span>` +
+      `<span class="side-bot-role">${esc(b.role || "")}</span>` +
+      '</span>';
+    item.title = `编辑 ${b.name}`;
+    item.onclick = () => { openBotsModal(); openBotEditor(b); };
+    box.appendChild(item);
+  }
+}
+
 async function loadBots() {
   try {
     const data = await api("/api/bots");
@@ -1644,6 +1670,7 @@ async function loadBots() {
     state.bots = state.bots || [];
   }
   renderBots(state.bots);
+  renderSideBots();
   if (state.mode === "group" && state.groupId) renderMembers(state.groupMembers);
 }
 
@@ -1928,15 +1955,16 @@ function wireMention() {
 /* --------------------------------------------------------- sidebar collapse */
 
 const SIDE_COLLAPSE_KEY = "mini-agent-side-collapsed";
-let sideCollapsed = { sessions: false, groups: false };
+let sideCollapsed = { sessions: false, groups: false, bots: false };
 
 function loadSideCollapse() {
   try {
     const parsed = JSON.parse(localStorage.getItem(SIDE_COLLAPSE_KEY) || "{}");
     sideCollapsed.sessions = parsed.sessions === true;
     sideCollapsed.groups = parsed.groups === true;
+    sideCollapsed.bots = parsed.bots === true;
   } catch {
-    sideCollapsed = { sessions: false, groups: false };
+    sideCollapsed = { sessions: false, groups: false, bots: false };
   }
   applySideCollapse();
 }
@@ -1944,10 +1972,13 @@ function loadSideCollapse() {
 function applySideCollapse() {
   $("sessionsZone").classList.toggle("collapsed", sideCollapsed.sessions);
   $("groupsZone").classList.toggle("collapsed", sideCollapsed.groups);
+  $("botsZone").classList.toggle("collapsed", sideCollapsed.bots);
   $("sessionsToggle").setAttribute("aria-expanded", String(!sideCollapsed.sessions));
   $("groupsToggle").setAttribute("aria-expanded", String(!sideCollapsed.groups));
+  $("botsToggle").setAttribute("aria-expanded", String(!sideCollapsed.bots));
   $("sessionsToggle").title = sideCollapsed.sessions ? "展开会话" : "折叠会话";
   $("groupsToggle").title = sideCollapsed.groups ? "展开群聊" : "折叠群聊";
+  $("botsToggle").title = sideCollapsed.bots ? "展开 Bots" : "折叠 Bots";
 }
 
 function toggleSideZone(zone) {
@@ -1960,6 +1991,7 @@ function wireSideCollapse() {
   loadSideCollapse();
   $("sessionsToggle").onclick = () => toggleSideZone("sessions");
   $("groupsToggle").onclick = () => toggleSideZone("groups");
+  $("botsToggle").onclick = () => toggleSideZone("bots");
 }
 
 /* ----------------------------------------------------------------------- ui */
