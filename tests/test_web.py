@@ -19,7 +19,7 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
-from mini_agent import build_tools, web  # noqa: E402
+from mini_agent import build_tools, web, web_server  # noqa: E402
 
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 
@@ -115,7 +115,7 @@ class WebTest(unittest.TestCase):
         web._model_config = lambda: model  # every session the page creates talks to the fake LLM
         self.explicit = web._new_session(self.tmp.name, model)
 
-        self.server = web.serve("127.0.0.1", self.port, self.tmp.name)
+        self.server = web_server.serve("127.0.0.1", self.port, self.tmp.name)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):
@@ -528,7 +528,7 @@ class WebTest(unittest.TestCase):
 
         with web._sessions_lock:
             web._sessions.clear()
-        second = web.serve("127.0.0.1", 0, self.tmp.name)  # same boot path as a real restart
+        second = web_server.serve("127.0.0.1", 0, self.tmp.name)  # same boot path as a real restart
         try:
             with web._sessions_lock:
                 live = list(web._sessions.values())

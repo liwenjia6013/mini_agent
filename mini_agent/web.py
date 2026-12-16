@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import errno
 import json
 import os
 import shutil
@@ -20,7 +19,7 @@ import sys
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 if __package__ in (None, ""):  # ran as a file (`python3 mini_agent/web.py`), not as a module
@@ -34,15 +33,14 @@ from .core import (
     WINDOW_MAX,
     WINDOW_MIN,
     estimate_messages_tokens,
-    tolerate_console_encoding,
 )
 from .llm import list_models, stream_chat
 from .tools import TOOL_NAMES, build_tools
-from .__main__ import _model_config
+from .config import model_config as _model_config
 from . import groups as groups_mod
 from . import skills as skills_mod
 
-__all__ = ["Session", "serve", "main"]
+__all__ = ["Session"]
 
 # A frozen (PyInstaller single-file) build bundles the static assets into the
 # binary; PyInstaller extracts them to sys._MEIPASS at runtime, so the web/ dir
@@ -1251,54 +1249,8 @@ def _state_payload() -> dict:
     }
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> ThreadingHTTPServer:
-    """Start the UI server; returns it so callers (and tests) can shut it down."""
-    _load_workspace(cwd or _workspace)
-    _scan_sessions()
-    _scan_groups()
-    skills_mod.list_skills(_skills_dir(), _skills_state_path())  # log invalid skill dirs at boot
-    _open_initial_session()
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    return server
-
-
-def main(argv: list[str] | None = None) -> int:
-    import sys
-
-    tolerate_console_encoding()
-
-    args = list(sys.argv[1:] if argv is None else argv)
-
-    def take(flag: str, default: str) -> str:
-        if flag in args:
-            i = args.index(flag)
-            value = args[i + 1]
-            del args[i : i + 2]
-            return value
-        return default
-
-    port = int(take("--port", "8765"))
-    host = take("--host", "127.0.0.1")
-    cwd = os.path.abspath(take("--cwd", os.getcwd()))
-
-    try:
-        server = serve(host, port, cwd)
-    except OSError as err:
-        if err.errno not in (errno.EADDRINUSE, errno.EACCES):
-            raise
-        # a traceback here reads like a bug in the app; it is just a taken port
-        raise SystemExit(f"cannot listen on {host}:{port} — {err.strerror}. "
-                         f"Another copy is probably running; try --port {port + 1}") from None
-    print(f"mini_agent web · {_model_config()['model']} · {cwd}\nhttp://{host}:{server.server_port}", flush=True)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print()
-    finally:
-        server.server_close()
-    return 0
-
-
 if __name__ == "__main__":
+    # Compat shim: `python3 -m mini_agent.web` / `python3 mini_agent/web.py` still work.
+    from .web_server import main
+
     raise SystemExit(main())

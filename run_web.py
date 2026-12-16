@@ -21,7 +21,8 @@ import webbrowser
 if __package__ in (None, "") and not getattr(sys, "frozen", False):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mini_agent import web  # noqa: E402
+from mini_agent import web_server  # noqa: E402
+from mini_agent.config import model_config  # noqa: E402
 
 
 def _env_port() -> int:
@@ -37,7 +38,7 @@ def main() -> int:
     cwd = os.path.abspath(os.path.expanduser(os.environ.get("MINI_AGENT_CWD", "~")))
 
     try:
-        server = web.serve(host, port, cwd)
+        server = web_server.serve(host, port, cwd)
     except OSError as err:
         if err.errno in (errno.EADDRINUSE, errno.EACCES):
             print(f"端口 {port} 已被占用，mini_agent 无法启动。", file=sys.stderr)
@@ -46,7 +47,7 @@ def main() -> int:
         raise
 
     url = f"http://{host}:{server.server_port}"
-    print(f"mini_agent web · {web._model_config()['model']} · {cwd}", flush=True)
+    print(f"mini_agent web · {model_config()['model']} · {cwd}", flush=True)
     print(f"浏览器已打开：{url}", flush=True)
     print("按 Ctrl+C 退出。", flush=True)
     try:

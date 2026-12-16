@@ -56,10 +56,12 @@ pyinstaller --clean --noconfirm mini_agent.spec
 
 ## 打包细节
 
-- **入口**：`run_web.py`（仓库根），起服务 + 打开浏览器 + `serve_forever()`。
+- **入口**：`run_web.py`（仓库根），起服务 + 打开浏览器 + `serve_forever()`（内部走
+  `mini_agent.web_server.serve`）。
 - **frozen 路径**：`mini_agent/web.py` 的 `WEB_DIR` 在 `sys.frozen` 时改用
   `sys._MEIPASS/web`（PyInstaller 把 `web/` 目录解压到那里），源码运行时维持原状。
 - **资源打入**：`mini_agent.spec` 的 `datas=[(web_dir, "web")]` 把整个
   `mini_agent/web/` 目录（index.html / app.css / app.js）打进二进制。
-- **模块收集**：`mini_agent` 包（llm / core / tools / web / __main__ / skills）全由
-  `run_web.py` 的 `from mini_agent import web` 静态引入链自动收集，无需 hiddenimports。
+- **模块收集**：`mini_agent` 包（web_server / web / config / core / llm / tools /
+  skills / groups）全由 `run_web.py` 的 `from mini_agent import web_server` 静态引入链
+  自动收集，无需 hiddenimports。

@@ -19,7 +19,7 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
-from mini_agent import llm, web  # noqa: E402
+from mini_agent import llm, web, web_server  # noqa: E402
 
 
 class FakeModels:
@@ -147,7 +147,7 @@ class ApiModelsTest(unittest.TestCase):
         web._disk_meta.clear()
         self.fake = FakeModels()
         self._write_settings(self.fake.base_url, "test-key")
-        self.server = web.serve("127.0.0.1", self.port, self.tmp.name)
+        self.server = web_server.serve("127.0.0.1", self.port, self.tmp.name)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):

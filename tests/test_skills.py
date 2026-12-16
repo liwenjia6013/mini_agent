@@ -22,7 +22,7 @@ TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TESTS))
 
 from mini_agent import skills as skills_mod  # noqa: E402
-from mini_agent import web  # noqa: E402
+from mini_agent import web, web_server  # noqa: E402
 
 
 # ---------------------------------------------------------------- helpers
@@ -478,7 +478,7 @@ class SkillWebTest(unittest.TestCase):
         with web._sessions_lock:
             web._sessions.clear()
         self.port = _free_port()
-        self.server = web.serve("127.0.0.1", self.port, self.tmp.name)
+        self.server = web_server.serve("127.0.0.1", self.port, self.tmp.name)
         import threading
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 

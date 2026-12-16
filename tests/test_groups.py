@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
 from mini_agent import groups as groups_mod  # noqa: E402
-from mini_agent import web  # noqa: E402
+from mini_agent import web, web_server  # noqa: E402
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 
 
@@ -288,7 +288,7 @@ class GroupWebTest(unittest.TestCase):
         with open(self.settings_path, "w", encoding="utf-8") as fh:
             json.dump({"base_url": self.fake.base_url, "api_key": "test", "model": "fake"}, fh)
         self.port = _free_port()
-        self.server = web.serve("127.0.0.1", self.port, self.tmp.name)
+        self.server = web_server.serve("127.0.0.1", self.port, self.tmp.name)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):

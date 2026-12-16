@@ -6,13 +6,18 @@ Python port of `@pi/agent-core` — one agent loop, seven tools, **stdlib only**
 
 ```
 mini_agent/
-  llm.py    OpenAI-compatible /chat/completions SSE client + tool_call reassembly
-  core.py   Agent loop, events, ToolContext, system prompt
-  tools.py  read / write / edit / bash / grep / find / ls
-  __main__.py  CLI (REPL or one-shot, --json for JSONL events)
-  web.py    Web UI server (http.server + SSE), approval handshake for bash
-  web/      index.html / app.css / app.js — no build step, no framework
-tests/      fake-SSE-server end-to-end checks for the loop and the web layer
+  llm.py         OpenAI-compatible /chat/completions SSE client + tool_call reassembly
+  core.py        Agent loop, events, ToolContext, system prompt, context compression
+  tools.py       read / write / edit / bash / grep / find / ls
+  skills.py      skill storage / loading / injection / zip validation
+  groups.py      Bot-mode group chat (bot profiles, GroupSession, @mention routing)
+  config.py      model config from env vars
+  cli.py         CLI logic (REPL / one-shot / --json JSONL)
+  web.py         Web UI feature code (settings / Session / Handler)
+  web_server.py  Web server launcher (serve / main)
+  __main__.py    thin CLI entry (→ cli.main)
+  web/           index.html / app.css / app.js — no build step, no framework
+tests/           fake-SSE-server end-to-end checks (6 suites, 181 checks)
 ```
 
 ## Use
@@ -25,7 +30,8 @@ export OPENAI_BASE_URL=https://api.openai.com/v1   # or LLM_BASE_URL
 export OPENAI_API_KEY=sk-...                       # or LLM_API_KEY
 export OPENAI_MODEL=gpt-4o-mini                    # or LLM_MODEL
 
-python3 -m mini_agent.web --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
+python3 -m mini_agent.web_server --port 8765 --cwd .  # web UI at http://127.0.0.1:8765
+python3 -m mini_agent.web --port 8765 --cwd .       # compat alias (same server)
 python3 -m mini_agent "fix the failing test"   # one turn, then exit
 python3 -m mini_agent                          # REPL, Ctrl-C aborts a turn
 python3 -m mini_agent --json --cwd . "..."     # JSONL events on stdout

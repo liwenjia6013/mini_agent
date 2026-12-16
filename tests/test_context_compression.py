@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(TESTS))
 sys.path.insert(0, TESTS)
 
 from mini_agent import Agent, estimate_messages_tokens, estimate_tokens  # noqa: E402
-from mini_agent import web  # noqa: E402
+from mini_agent import web, web_server  # noqa: E402
 from mini_agent.core import (  # noqa: E402
     L1_HEAD_TOKENS,
     L1_TAIL_TOKENS,
@@ -299,7 +299,7 @@ class SettingsWebTest(unittest.TestCase):
         with web._sessions_lock:
             web._sessions.clear()
         self.port = _free_port()
-        self.server = web.serve("127.0.0.1", self.port, self.tmp.name)
+        self.server = web_server.serve("127.0.0.1", self.port, self.tmp.name)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self):
