@@ -553,7 +553,8 @@ function earlierNote(id, hidden) {
 }
 
 async function newSession() {
-  if (state.busy) return;
+  // A running turn is server-side and outlives this page: openSession closes the old stream,
+  // the old session keeps running and re-attaches when you click it again. No reason to block.
   const data = await api("/api/sessions", { cwd: state.cwd });
   await refreshState();
   await openSession(data.session.id);
