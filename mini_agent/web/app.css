@@ -343,7 +343,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* ------------------------------------------------------------------ composer */
 .composer-wrap {
   flex: 0 0 auto; padding: 10px 26px 12px; max-width: var(--chat-max);
-  margin: 0 auto; width: 100%;
+  margin: 0 auto; width: 100%; position: relative;
 }
 .composer {
   display: flex; align-items: flex-end; gap: 8px;
@@ -564,8 +564,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .check em { font: 400 11px/1.5 var(--ui); font-style: normal; color: var(--text-dim); }
 
 /* ------------------------------------------------------------ bot mode (groups) */
-.group-zone { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
-.group-zone-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px 9px; }
+.side-zone + .side-zone { border-top: 1px solid var(--border); margin-top: 8px; padding-top: 8px; }
+.side-zone-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 4px 9px; }
+.zone-actions { display: flex; align-items: center; gap: 2px; }
+.side-collapse { transition: transform .15s ease; }
+.side-zone.collapsed .side-collapse { transform: rotate(-90deg); }
+.side-zone.collapsed .sessions,
+.side-zone.collapsed .groups,
+.side-zone.collapsed .group-edit { display: none; }
 .zone-label {
   font: 500 10px/1.6 var(--ui); letter-spacing: .08em; text-transform: uppercase;
   color: var(--text-dim);
@@ -655,7 +661,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .bot-edit:hover { color: var(--accent); }
 @media (hover: none) { .bot-edit, .bot-del { opacity: 1; } }
 
-.bot-edit { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.bot-editor { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.bot-editor[hidden] { display: none; }
 .bot-colors { display: flex; flex-wrap: wrap; gap: 6px; }
 .bot-swatch {
   width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent;
@@ -668,3 +675,19 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .bot-note[hidden] { display: none; }
 .bot-note.ok { color: var(--verb); }
 .bot-note.bad { color: var(--danger); }
+
+/* ------------------------------------------------------------ @mention panel */
+.mention-panel {
+  position: absolute; left: 26px; right: 26px; bottom: calc(100% + 6px);
+  max-height: 240px; overflow-y: auto; z-index: 10;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: var(--shadow); padding: 4px;
+}
+.mention-panel[hidden] { display: none; }
+.mention-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 7px; cursor: pointer; font-size: 12.5px;
+}
+.mention-item.sel { background: var(--bg-hover); }
+.mention-name { font-weight: 600; }
+.mention-role { color: var(--text-dim); font-size: 11px; }

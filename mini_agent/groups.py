@@ -22,6 +22,7 @@ from .core import DEFAULT_SYSTEM_PROMPT, Agent
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
 GROUP_ID_RE = re.compile(r"^g_[0-9a-f]{8}$")
 MAX_MEMBERS = 4
+MAX_CHAIN_TURNS = 8  # max bot rounds per user message; guards against A<->B @ loops
 BOT_COLORS = ("blue", "violet", "green", "orange", "cyan", "magenta", "red", "yellow")
 APPROVAL_TIMEOUT = 600
 
@@ -181,6 +182,7 @@ def _group_preamble(bot: dict, member_names: dict) -> str:
     return (
         f"你是 {name}{role_part}，在一个群聊里。成员有：{members}。"
         f"别人的话以 [名字] 开头，你自己的话不需要前缀。只说你作为 {name} 该说的话。"
+        f"你可以在回复里用 @成员名 让 TA 接着回答。"
     )
 
 
@@ -224,6 +226,38 @@ def build_member_messages(bot: dict, member_names: dict, events: list[dict]) -> 
             nm = member_names.get(speaker, speaker)
             messages.append({"role": "user", "content": f"[{nm}] {text}"})
     return messages
+
+
+def _mention_boundary(ch: str) -> bool:
+    """A name match must end here: whitespace, punctuation, or any non-word char."""
+    return not (ch.isalnum() or ch == "_")
+
+
+def mention_targets(text: str, member_names: dict) -> list[str]:
+    """Parse `@名字` mentions in a bot reply -> member ids, order-preserving and deduped.
+
+    member_names: {bot_id: name}. Names are matched longest-first so `@小明` is not
+    swallowed by `@小`; a match must end at a boundary (whitespace / punctuation / EOL).
+    Non-member names are ignored.
+    """
+    if not text:
+        return []
+    hits: list[tuple[int, str]] = []
+    for bot_id, raw_name in sorted(member_names.items(), key=lambda kv: -len(str(kv[1]))):
+        name = str(raw_name or "").strip()
+        if not name:
+            continue
+        for m in re.finditer(r"@" + re.escape(name), text):
+            after = m.end()
+            if after < len(text) and not _mention_boundary(text[after]):
+                continue
+            hits.append((m.start(), bot_id))
+    hits.sort(key=lambda h: h[0])
+    seen: list[str] = []
+    for _, bot_id in hits:
+        if bot_id not in seen:
+            seen.append(bot_id)
+    return seen
 
 
 class GroupSession:
@@ -298,12 +332,29 @@ class GroupSession:
 
         def work() -> None:
             try:
-                for bot_id in mentions:
-                    if self._abort.is_set():
+                # (bot_id, run_prompt, is_initial): initial mentions run on the frozen history
+                # and the user's own words; relayed bots run on a live snapshot so they see the
+                # current round's user message and every speaker before them.
+                queue = [(m, prompt, True) for m in mentions]
+                queued = set(mentions)
+                ran = 0
+                while queue and not self._abort.is_set():
+                    if ran >= MAX_CHAIN_TURNS:
+                        self.record({"type": "group_notice",
+                                     "text": f"已停止：成员互相 @ 达到连续 {MAX_CHAIN_TURNS} 回合上限"})
                         break
+                    bot_id, bot_prompt, is_initial = queue.pop(0)
+                    queued.discard(bot_id)
                     bot = bots_by_id.get(bot_id)
-                    if bot is not None:
-                        self._run_bot(bot, member_names, history, prompt, run_context)
+                    if bot is None:
+                        continue
+                    ran += 1
+                    events = history if is_initial else list(self.events)
+                    reply = self._run_bot(bot, member_names, events, bot_prompt, run_context)
+                    for target in mention_targets(reply, member_names):
+                        if target != bot_id and target not in queued:
+                            queued.add(target)
+                            queue.append((target, f"（{bot['name']} 在回复里 @ 了你）请接着回答。", False))
             finally:
                 self._current_agent = None
                 self._running.clear()
@@ -318,7 +369,8 @@ class GroupSession:
         return True
 
     def _run_bot(self, bot: dict, member_names: dict, history: list[dict],
-                 prompt: str, run_context: dict) -> None:
+                 prompt: str, run_context: dict) -> str:
+        """Run one member and return its final reply text (all text_delta joined)."""
         agent = Agent(
             model=run_context["model"],
             cwd=self.cwd,
@@ -331,14 +383,21 @@ class GroupSession:
         )
         agent.messages = build_member_messages(bot, member_names, history)
         self._current_agent = agent
+        text_parts: list[str] = []
+        reply = ""
         try:
             self.record({"type": "speaker_start", "actor": bot["id"], "name": bot["name"]})
             for event in agent.run(prompt):
                 self.record({**event, "actor": bot["id"]})
+                if event["type"] == "text_delta":
+                    text_parts.append(event.get("text", ""))
         except Exception as err:  # noqa: BLE001 - surfaced in the stream; move on to the next bot
             self.record({"type": "error", "actor": bot["id"], "message": str(err)})
         finally:
-            self.record({"type": "speaker_end", "actor": bot["id"]})
+            reply = "".join(text_parts)
+            others = [t for t in mention_targets(reply, member_names) if t != bot["id"]]
+            self.record({"type": "speaker_end", "actor": bot["id"], "mentions": others})
+        return reply
 
     def abort(self) -> None:
         self._abort.set()

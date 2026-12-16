@@ -1390,6 +1390,7 @@ function handleGroupEvent(ev) {
     case "context_trimmed": note(`[dropped ${ev.dropped} earlier messages to fit the context window]`); break;
     case "context_compressed": note(compressionNote(ev)); break;
     case "context_usage": setContextMeter(ev.current_tokens, ev.window_tokens); break;
+    case "group_notice": note(ev.text); break;
     case "agent_end":
       groupView.current()?.endThinking();
       if (ev.reason === "aborted") note("[aborted]");
@@ -1670,7 +1671,11 @@ async function deleteBot(bot) {
 }
 
 function wireBotMode() {
-  $("newGroupBtn").onclick = async () => { await loadBots(); openGroupEditor($("groupEdit").hidden); };
+  $("newGroupBtn").onclick = async () => {
+    if (sideCollapsed.groups) toggleSideZone("groups");
+    await loadBots();
+    openGroupEditor($("groupEdit").hidden);
+  };
   $("groupCancel").onclick = () => openGroupEditor(false);
   $("groupCreate").onclick = () => createGroup();
   $("groupName").addEventListener("keydown", (e) => {
@@ -1686,6 +1691,138 @@ function wireBotMode() {
   $("botPrompt").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveBot(); }
   });
+}
+
+/* ----------------------------------------------------------------- @mention */
+
+let mentionOpen = false;
+let mentionActive = -1;
+let mentionCandidates = [];
+
+function currentGroupMembers() {
+  return (state.groupMembers || []).map((id) => botById(id));
+}
+
+function mentionToken() {
+  const pos = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, pos);
+  const m = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (!m) return null;
+  return { at: m.index + m[1].length, end: pos, prefix: m[2] };
+}
+
+function renderMention() {
+  const box = $("mentionPanel");
+  box.textContent = "";
+  mentionCandidates.forEach((b, i) => {
+    const item = document.createElement("div");
+    item.className = "mention-item" + (i === mentionActive ? " sel" : "");
+    item.innerHTML =
+      `<span class="member-dot" style="background:${botColor(b.color)}"></span>` +
+      `<span class="mention-name">${esc(b.name)}</span>` +
+      `<span class="mention-role">${esc(b.role || "")}</span>`;
+    item.addEventListener("mousedown", (e) => { e.preventDefault(); chooseMention(i); });
+    box.appendChild(item);
+  });
+}
+
+function closeMention() {
+  mentionOpen = false;
+  mentionActive = -1;
+  mentionCandidates = [];
+  $("mentionPanel").hidden = true;
+}
+
+function updateMention() {
+  if (state.mode !== "group") { closeMention(); return; }
+  const tok = mentionToken();
+  if (!tok) { closeMention(); return; }
+  const candidates = currentGroupMembers().filter((b) => b.name.startsWith(tok.prefix));
+  if (!candidates.length) { closeMention(); return; }
+  const wasOpen = mentionOpen;
+  mentionCandidates = candidates;
+  if (!wasOpen || mentionActive < 0) mentionActive = 0;
+  else if (mentionActive >= candidates.length) mentionActive = candidates.length - 1;
+  renderMention();
+  $("mentionPanel").hidden = false;
+  mentionOpen = true;
+}
+
+function chooseMention(i) {
+  const b = mentionCandidates[i];
+  if (!b) { closeMention(); return; }
+  const tok = mentionToken();
+  const start = tok ? tok.at : (input.selectionStart ?? input.value.length);
+  const end = tok ? tok.end : (input.selectionStart ?? input.value.length);
+  closeMention();
+  input.setRangeText(`@${b.name} `, start, end, "end");
+  input.focus();
+  autoGrow();
+}
+
+function moveMention(delta) {
+  if (!mentionCandidates.length) return;
+  mentionActive = (mentionActive + delta + mentionCandidates.length) % mentionCandidates.length;
+  renderMention();
+}
+
+function mentionKeydown(e) {
+  if (!mentionOpen) return false;
+  if (e.key === "ArrowDown") { e.preventDefault(); moveMention(1); return true; }
+  if (e.key === "ArrowUp") { e.preventDefault(); moveMention(-1); return true; }
+  if ((e.key === "Enter" || e.key === "Tab") && !e.isComposing) {
+    e.preventDefault();
+    chooseMention(mentionActive);
+    return true;
+  }
+  if (e.key === "Escape") { e.preventDefault(); closeMention(); return true; }
+  return false;
+}
+
+function wireMention() {
+  input.addEventListener("input", updateMention);
+  input.addEventListener("click", updateMention);
+  input.addEventListener("keyup", (e) => {
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) updateMention();
+  });
+  input.addEventListener("blur", () => closeMention());
+}
+
+/* --------------------------------------------------------- sidebar collapse */
+
+const SIDE_COLLAPSE_KEY = "mini-agent-side-collapsed";
+let sideCollapsed = { sessions: false, groups: false };
+
+function loadSideCollapse() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SIDE_COLLAPSE_KEY) || "{}");
+    sideCollapsed.sessions = parsed.sessions === true;
+    sideCollapsed.groups = parsed.groups === true;
+  } catch {
+    sideCollapsed = { sessions: false, groups: false };
+  }
+  applySideCollapse();
+}
+
+function applySideCollapse() {
+  $("sessionsZone").classList.toggle("collapsed", sideCollapsed.sessions);
+  $("groupsZone").classList.toggle("collapsed", sideCollapsed.groups);
+  $("sessionsToggle").setAttribute("aria-expanded", String(!sideCollapsed.sessions));
+  $("groupsToggle").setAttribute("aria-expanded", String(!sideCollapsed.groups));
+  $("sessionsToggle").title = sideCollapsed.sessions ? "展开会话" : "折叠会话";
+  $("groupsToggle").title = sideCollapsed.groups ? "展开群聊" : "折叠群聊";
+}
+
+function toggleSideZone(zone) {
+  sideCollapsed[zone] = !sideCollapsed[zone];
+  try { localStorage.setItem(SIDE_COLLAPSE_KEY, JSON.stringify(sideCollapsed)); } catch { /* ignore */ }
+  applySideCollapse();
+}
+
+function wireSideCollapse() {
+  loadSideCollapse();
+  $("sessionsToggle").onclick = () => toggleSideZone("sessions");
+  $("groupsToggle").onclick = () => toggleSideZone("groups");
 }
 
 /* ----------------------------------------------------------------------- ui */
@@ -1722,6 +1859,8 @@ function boot() {
   wireSettings();
   wireSkills();
   wireBotMode();
+  wireMention();
+  wireSideCollapse();
   loadBots();
 
   // quick toggle: flips to the opposite of what is on screen, leaving "system" behind
@@ -1750,6 +1889,7 @@ function boot() {
 
   input.addEventListener("input", autoGrow);
   input.addEventListener("keydown", (e) => {
+    if (mentionKeydown(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       send();

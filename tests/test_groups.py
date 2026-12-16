@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(TESTS))
@@ -174,6 +175,44 @@ class GroupDomainTest(unittest.TestCase):
         meta = groups_mod.scan_groups(self.base)
         self.assertIn(gid, meta)
         self.assertEqual(meta[gid]["name"], "g1")
+
+    def test_preamble_mentions_relay(self):
+        bot = _bot("Alice", i=0)
+        names = {"b_00000000": "Alice", "b_00000001": "Bob"}
+        p = groups_mod._group_preamble(bot, names)
+        self.assertIn("@", p)
+        self.assertIn("接着回答", p)
+        msgs = groups_mod.build_member_messages(bot, names, [])
+        self.assertIn("接着回答", msgs[0]["content"])
+
+
+class MentionTargetsTest(unittest.TestCase):
+    def test_chinese_names(self):
+        names = {"b_1": "小明", "b_2": "阿强"}
+        self.assertEqual(groups_mod.mention_targets("@小明 你来", names), ["b_1"])
+        self.assertEqual(groups_mod.mention_targets("@阿强", names), ["b_2"])
+
+    def test_longest_first(self):
+        names = {"b_1": "小", "b_2": "小明"}
+        self.assertEqual(groups_mod.mention_targets("@小明", names), ["b_2"], "@小明 不能被 @小 吞")
+        self.assertEqual(groups_mod.mention_targets("@小 你好", names), ["b_1"])
+
+    def test_boundary(self):
+        names = {"b_1": "Alice", "b_2": "Bob"}
+        self.assertEqual(groups_mod.mention_targets("@Alice 说句话", names), ["b_1"])  # 空白
+        self.assertEqual(groups_mod.mention_targets("@Alice。继续", names), ["b_1"])    # 中文标点
+        self.assertEqual(groups_mod.mention_targets("你好@Alice", names), ["b_1"])       # 前面无需边界
+        self.assertEqual(groups_mod.mention_targets("@Alicex", names), [], "@Alicex 不应匹配 Alice")
+
+    def test_dedup_order(self):
+        names = {"b_1": "Alice", "b_2": "Bob", "b_3": "Carol"}
+        self.assertEqual(groups_mod.mention_targets("@Bob 再 @Alice 又 @Bob", names), ["b_2", "b_1"])
+
+    def test_ignores_non_member_and_empty(self):
+        names = {"b_1": "Alice"}
+        self.assertEqual(groups_mod.mention_targets("@Nobody", names), [])
+        self.assertEqual(groups_mod.mention_targets("", names), [])
+        self.assertEqual(groups_mod.mention_targets("没有 @", names), [])
 
 
 # ---------------------------------------------------------------- HTTP 工具
@@ -560,6 +599,78 @@ class GroupWebTest(unittest.TestCase):
         for bad in ("g_../evil", "g_ZZZZZZZZ", "g_123456789"):
             self.assertEqual(_get(self.port, f"/api/groups/get?id={bad}")[0], 404, bad)
             self.assertEqual(_post(self.port, "/api/groups/delete", {"id": bad})[0], 404, bad)
+
+    # ---- 群内互相 @（接力）
+    def test_relay_end_to_end(self):
+        a = self._create_bot("Alice")
+        b = self._create_bot("Bob")
+        gid = self._create_group("g", [a["id"], b["id"]])
+        self.fake.scripts = [_answer("@Bob 你来回答"), _answer("bob replies")]
+        _post(self.port, "/api/groups/chat", {"group": gid, "prompt": "开始吧", "mentions": [a["id"]]})
+        frames = _sse_frames(self.port, gid)
+
+        # speaker 顺序 Alice→Bob
+        starts = [f for f in frames if f["type"] == "speaker_start"]
+        self.assertEqual([f["actor"] for f in starts], [a["id"], b["id"]])
+        # speaker_end.mentions：Alice @ 了 Bob，Bob 没 @ 人
+        ends = [f for f in frames if f["type"] == "speaker_end"]
+        self.assertEqual(ends[0]["mentions"], [b["id"]])
+        self.assertEqual(ends[1]["mentions"], [])
+
+        # 初始被 @ 的 Alice 上下文 = 冻结 history（空）+ 用户原话
+        reqs = self.fake.requests
+        self.assertEqual(len(reqs), 2)
+        alice_msgs = reqs[0]["body"]["messages"]
+        self.assertEqual([m["role"] for m in alice_msgs], ["system", "user"])
+        self.assertEqual(alice_msgs[1]["content"], "开始吧")
+        # 接力 Bob 的上下文 = 用户原话 + [Alice] 回复 + 接力提示
+        bob_msgs = reqs[1]["body"]["messages"]
+        self.assertEqual([m["role"] for m in bob_msgs], ["system", "user", "user", "user"])
+        self.assertEqual(bob_msgs[1]["content"], "开始吧")
+        self.assertEqual(bob_msgs[2]["content"], "[Alice] @Bob 你来回答")
+        self.assertIn("Alice 在回复里 @ 了你", bob_msgs[3]["content"])
+
+    def test_self_mention_ignored(self):
+        a = self._create_bot("Alice")
+        gid = self._create_group("g", [a["id"]])
+        self.fake.scripts = [_answer("@Alice 补充一下")]
+        _post(self.port, "/api/groups/chat", {"group": gid, "prompt": "hi", "mentions": [a["id"]]})
+        frames = _sse_frames(self.port, gid)
+        self.assertEqual(sum(1 for f in frames if f["type"] == "speaker_start"), 1, "自 @ 不应重复排队")
+        ends = [f for f in frames if f["type"] == "speaker_end"]
+        self.assertEqual(ends[0]["mentions"], [])
+
+    def test_relay_chain_caps(self):
+        a = self._create_bot("Alice")
+        b = self._create_bot("Bob")
+        gid = self._create_group("g", [a["id"], b["id"]])
+        self.fake.scripts = [_answer("@Bob 你来"), _answer("@Alice 你来")]
+        with mock.patch.object(groups_mod, "MAX_CHAIN_TURNS", 2):
+            _post(self.port, "/api/groups/chat", {"group": gid, "prompt": "hi", "mentions": [a["id"]]})
+            frames = _sse_frames(self.port, gid)
+        notice = [f for f in frames if f["type"] == "group_notice"]
+        self.assertTrue(notice, "跑满上限应产生 group_notice")
+        self.assertIn("上限", notice[0]["text"])
+        self.assertEqual(sum(1 for f in frames if f["type"] == "speaker_start"), 2, "上限处应恰好跑了 2 个 bot")
+
+    def test_abort_stops_relay_chain(self):
+        a = self._create_bot("Alice")
+        b = self._create_bot("Bob")
+        gid = self._create_group("g", [a["id"], b["id"]])
+        self.fake.scripts = [_answer("@Bob 你来")] + _bash_scripts("sleep 30", "done")
+        _post(self.port, "/api/groups/chat", {"group": gid, "prompt": "hi", "mentions": [a["id"]], "approveShell": False})
+        # 等 Bob 被接力并开始跑 bash
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            _, data = _get(self.port, f"/api/groups/get?id={gid}")
+            if any(e.get("type") == "tool_start" and e.get("actor") == b["id"] for e in data["events"]):
+                break
+            time.sleep(0.02)
+        status, body = _post(self.port, "/api/groups/abort", {"group": gid})
+        self.assertEqual(status, 200)
+        self.assertTrue(_wait_group_idle(self.port, gid, timeout=10), "abort 后接力链应停止")
+        frames = _sse_frames(self.port, gid)
+        self.assertTrue(any("aborted" in json.dumps(f, ensure_ascii=False) for f in frames))
 
 
 if __name__ == "__main__":

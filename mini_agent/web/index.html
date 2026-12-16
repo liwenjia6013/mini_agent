@@ -16,11 +16,20 @@
       <button class="icon" id="newBtn" title="New chat">+</button>
     </div>
     <div class="side-scroll" id="sideScroll">
-      <div class="sessions" id="sessions"></div>
-      <div class="group-zone">
-        <div class="group-zone-head">
+      <div class="side-zone" id="sessionsZone">
+        <div class="side-zone-head">
+          <span class="zone-label">会话</span>
+          <button class="icon side-collapse" id="sessionsToggle" type="button" title="折叠会话" aria-expanded="true">▾</button>
+        </div>
+        <div class="sessions" id="sessions"></div>
+      </div>
+      <div class="side-zone" id="groupsZone">
+        <div class="side-zone-head">
           <span class="zone-label">群聊</span>
-          <button class="icon" id="newGroupBtn" title="新建群">+</button>
+          <div class="zone-actions">
+            <button class="icon" id="newGroupBtn" title="新建群">+</button>
+            <button class="icon side-collapse" id="groupsToggle" type="button" title="折叠群聊" aria-expanded="true">▾</button>
+          </div>
         </div>
         <div class="groups" id="groups"></div>
         <div class="group-edit" id="groupEdit" hidden>
@@ -77,6 +86,7 @@
     </div>
 
     <div class="composer-wrap">
+      <div class="mention-panel" id="mentionPanel" hidden></div>
       <div class="composer">
         <textarea id="input" rows="1" placeholder="Message…" autofocus></textarea>
         <button class="send" id="sendBtn" title="Send (⏎)">↑</button>
@@ -193,7 +203,7 @@
         <h3>Bots</h3>
         <div class="bot-list" id="botList"></div>
         <button class="btn" id="addBotBtn" type="button">新建 bot</button>
-        <div class="bot-edit" id="botEdit" hidden>
+        <div class="bot-editor" id="botEdit" hidden>
           <label class="field">
             <span>名字 <em>@mention 用，唯一</em></span>
             <input id="botName" type="text" spellcheck="false" placeholder="米设">
