@@ -39,6 +39,7 @@ from .core import (
 from .llm import list_models, stream_chat
 from .tools import TOOL_NAMES, build_tools
 from .__main__ import _model_config
+from . import groups as groups_mod
 from . import skills as skills_mod
 
 __all__ = ["Session", "serve", "main"]
@@ -64,6 +65,10 @@ HEARTBEAT_SECONDS = 15
 _sessions: dict[str, "Session"] = {}
 _sessions_lock = threading.Lock()
 _workspace = os.getcwd()
+
+_groups: dict[str, "groups_mod.GroupSession"] = {}
+_groups_lock = threading.Lock()
+_groups_meta: dict[str, dict] = {}  # scanned group index (like _disk_meta)
 
 
 # ------------------------------------------------------------------- settings
@@ -614,6 +619,65 @@ def _delete_session(sid: str) -> bool:
     return True
 
 
+# ------------------------------------------------------------------- groups
+def _groups_base() -> str:
+    return os.path.dirname(SETTINGS_PATH)
+
+
+def _scan_groups() -> None:
+    _groups_meta.clear()
+    _groups_meta.update(groups_mod.scan_groups(_groups_base()))
+
+
+def _get_group(gid) -> "groups_mod.GroupSession | None":
+    gid = str(gid or "")
+    if not groups_mod._valid_gid(gid):
+        return None
+    with _groups_lock:
+        if gid in _groups:
+            return _groups[gid]
+    session = groups_mod.load_group(_groups_base(), gid)
+    if session:
+        with _groups_lock:
+            if gid in _groups:
+                return _groups[gid]
+            _groups[gid] = session
+    return session
+
+
+def _new_group(name, member_ids, cwd: str) -> "groups_mod.GroupSession":
+    session = groups_mod.create_group(_groups_base(), name, member_ids, cwd)
+    with _groups_lock:
+        _groups[session.id] = session
+    return session
+
+
+def _delete_group(gid) -> bool:
+    gid = str(gid or "")
+    if not groups_mod._valid_gid(gid):
+        return False
+    with _groups_lock:
+        session = _groups.pop(gid, None)
+    if session:
+        session.deleted = True
+        session.abort()
+        if session.is_running() and session._run_slot.acquire(timeout=5):
+            session._run_slot.release()
+    _groups_meta.pop(gid, None)
+    return groups_mod.delete_group(_groups_base(), gid)
+
+
+def _group_run_context() -> dict:
+    config = _settings()
+    return {
+        "model": _model_from(config),
+        "tools": _effective_tools(build_tools(config["tools"])),
+        "context_window": int(config["context_window"]),
+        "summarize": bool(config["summarize"]),
+        "max_turns": int(config["max_turns"]),
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "mini-agent-web/0.1"
 
@@ -634,6 +698,9 @@ class Handler(BaseHTTPRequestHandler):
             "invalid_path": 400,
         }.get(err.code, 400)
         return self._json({"error": err.message, "code": err.code}, status)
+
+    def _group_error(self, err) -> None:
+        return self._json({"error": err.message, "code": err.code}, err.status)
 
     def _file(self, name: str) -> None:
         path = os.path.join(WEB_DIR, name)
@@ -730,6 +797,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json_skill_error(err)
             return self._json({"ok": True, "name": result["name"], "path": result["path"], "content": result["content"]})
 
+        if url.path == "/api/bots":
+            return self._json({"bots": groups_mod.load_bots(_groups_base())})
+
+        if url.path == "/api/groups":
+            with _groups_lock:
+                live_infos = [g.info() for g in _groups.values()]
+            live_ids = {i["id"] for i in live_infos}
+            infos = live_infos + [meta for gid, meta in _groups_meta.items() if gid not in live_ids]
+            infos = [i for i in infos if _same_dir(i.get("cwd", ""), _workspace)]
+            infos.sort(key=lambda i: i.get("created", 0), reverse=True)
+            return self._json({"groups": infos})
+
+        if url.path == "/api/groups/get":
+            group = _get_group((query.get("id") or [""])[0])
+            if not group:
+                return self._json({"error": "no such group"}, 404)
+            return self._json({"group": group.info(), "events": group.events, "total": len(group.events)})
+
+        if url.path == "/api/groups/events":
+            group = _get_group((query.get("group") or [""])[0])
+            if not group:
+                return self._json({"error": "no such group"}, 404)
+            return self._stream(group.events, group.is_running, (query.get("since") or ["0"])[0])
+
+        if url.path == "/api/groups/approval":
+            group = _get_group((query.get("group") or [""])[0])
+            request = group.approval if group else None
+            pending = {"rid": request.rid, "command": request.command} if request else None
+            return self._json({"approval": pending})
+
         return self._json({"error": "not found"}, 404)
 
     # ------------------------------------------------------------------- POST
@@ -815,6 +912,63 @@ class Handler(BaseHTTPRequestHandler):
             _apply_skills()
             return self._json({"ok": True})
 
+        if url.path == "/api/bots":
+            try:
+                bot, bots = groups_mod.upsert_bot(_groups_base(), body)
+            except groups_mod.GroupError as err:
+                return self._group_error(err)
+            return self._json({"ok": True, "bot": bot, "bots": bots})
+
+        if url.path == "/api/bots/delete":
+            try:
+                bots = groups_mod.delete_bot(_groups_base(), body.get("id"))
+            except groups_mod.GroupError as err:
+                return self._group_error(err)
+            return self._json({"ok": True, "bots": bots})
+
+        if url.path == "/api/groups":
+            try:
+                group = _new_group(body.get("name"), body.get("members"), _workspace)
+            except groups_mod.GroupError as err:
+                return self._group_error(err)
+            return self._json({"ok": True, "group": group.info()}, 201)
+
+        if url.path == "/api/groups/update":
+            try:
+                group = groups_mod.update_group(_groups_base(), body.get("id"),
+                                                body.get("name"), body.get("members"))
+            except groups_mod.GroupError as err:
+                return self._group_error(err)
+            with _groups_lock:
+                _groups[group.id] = group
+            return self._json({"ok": True, "group": group.info()})
+
+        if url.path == "/api/groups/delete":
+            if not _delete_group(body.get("id")):
+                return self._json({"error": "no such group"}, 404)
+            return self._json({"ok": True})
+
+        if url.path == "/api/groups/chat":
+            return self._group_chat(body)
+
+        if url.path == "/api/groups/approve":
+            group = _get_group(body.get("group"))
+            if not group:
+                return self._json({"error": "no such group"}, 404)
+            request = group.approval
+            if request and request.rid == body.get("rid") and not request.done.is_set():
+                request.allow = bool(body.get("allow"))
+                request.done.set()
+                return self._json({"ok": True})
+            return self._json({"ok": False, "error": "stale approval"}, 409)
+
+        if url.path == "/api/groups/abort":
+            group = _get_group(body.get("group"))
+            if not group:
+                return self._json({"error": "no such group"}, 404)
+            group.abort()
+            return self._json({"ok": True})
+
         session = _get_session(body.get("session"))
         if not session:
             return self._json({"error": "no such session"}, 404)
@@ -860,12 +1014,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True, "session": session.info()}, 202)
 
     # ----------------------------------------------------------------- events
-    def _events(self, session: Session, since: str) -> None:
-        """Live tail of the session's event log. `since` is the next index the caller wants.
-
-        Read-only, so it needs no CSRF header and EventSource can open it. Another origin
-        cannot read the response because we never send CORS headers.
-        """
+    def _stream(self, events: list, is_running, since: str) -> None:
+        """Generic SSE tail over an event list + a running predicate. `since` is the next
+        index the caller wants. Read-only, so no CSRF header; EventSource opens it directly."""
         try:
             cursor = max(0, int(since))
         except ValueError:
@@ -882,10 +1033,10 @@ class Handler(BaseHTTPRequestHandler):
         beat = time.monotonic()
         try:
             while True:
-                while cursor < len(session.events):
-                    self._sse({**session.events[cursor], "seq": cursor})
+                while cursor < len(events):
+                    self._sse({**events[cursor], "seq": cursor})
                     cursor += 1
-                if not session.is_running() and cursor >= len(session.events):
+                if not is_running() and cursor >= len(events):
                     self._sse({"type": "stream_end", "seq": cursor})
                     return
                 if time.monotonic() - beat >= HEARTBEAT_SECONDS:
@@ -897,6 +1048,39 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(0.05)
         except (BrokenPipeError, ConnectionResetError):
             return  # the tab went away; the run keeps going and can be re-tailed
+
+    def _events(self, session: Session, since: str) -> None:
+        return self._stream(session.events, session.is_running, since)
+
+    def _group_chat(self, body: dict) -> None:
+        group = _get_group(body.get("group"))
+        if not group:
+            return self._json({"error": "no such group"}, 404)
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return self._json({"error": "empty prompt", "code": "empty_prompt"}, 400)
+        raw_mentions = body.get("mentions")
+        mentions: list[str] = []
+        if isinstance(raw_mentions, list):
+            for m in raw_mentions:
+                m = str(m)
+                if not groups_mod.BOT_ID_RE.match(m):
+                    return self._json({"error": "非法的成员 id", "code": "bad_mention"}, 400)
+                if m not in mentions:
+                    mentions.append(m)
+        if not mentions:
+            return self._json({"error": "请用 @ 选择要回答的成员", "code": "no_mentions"}, 400)
+        member_set = set(group.members)
+        if any(m not in member_set for m in mentions):
+            return self._json({"error": "被 @ 的成员不在群里", "code": "bad_mention"}, 400)
+        if group.is_running():
+            return self._json({"error": "group is already running"}, 409)
+
+        group.approve_shell = bool(body.get("approveShell", True))
+        bots = groups_mod.load_bots(_groups_base())
+        if not group.start(prompt, mentions, _group_run_context(), bots):
+            return self._json({"error": "group is already running"}, 409)
+        return self._json({"ok": True, "group": group.info()}, 202)
 
     def _sse(self, event: dict) -> None:
         self.wfile.write(f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode())
@@ -1071,6 +1255,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> 
     """Start the UI server; returns it so callers (and tests) can shut it down."""
     _load_workspace(cwd or _workspace)
     _scan_sessions()
+    _scan_groups()
     skills_mod.list_skills(_skills_dir(), _skills_state_path())  # log invalid skill dirs at boot
     _open_initial_session()
     server = ThreadingHTTPServer((host, port), Handler)

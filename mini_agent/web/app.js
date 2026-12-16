@@ -6,7 +6,7 @@ const scroller = $("scroll");
 const input = $("input");
 const sendBtn = $("sendBtn");
 
-const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askShell: true, hasKey: false, tools: [], seq: 0 };
+const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null };
 
 /* ------------------------------------------------------------------ markdown */
 
@@ -165,10 +165,19 @@ function note(text) {
 /* --------------------------------------------------------------- transcript */
 
 class TurnNode {
-  constructor(list, showRole) {
+  constructor(list, showRole, speaker) {
     this.el = document.createElement("div");
     this.el.className = "turn assistant";
-    if (showRole) {
+    if (speaker) {
+      const label = document.createElement("div");
+      label.className = "speaker";
+      label.innerHTML =
+        `<span class="speaker-dot" style="background:${speaker.color}"></span>` +
+        `<span class="speaker-name" style="color:${speaker.color}">${esc(speaker.name)}</span>` +
+        '<span class="speaker-live"><span class="spin"></span> 正在回答…</span>';
+      this.el.appendChild(label);
+      this.live = label.querySelector(".speaker-live");
+    } else if (showRole) {
       const role = document.createElement("div");
       role.className = "role";
       role.textContent = state.model || "assistant";
@@ -181,7 +190,12 @@ class TurnNode {
     this.tools = new Map();
   }
 
+  endSpeaking() {
+    if (this.live) { this.live.remove(); this.live = null; }
+  }
+
   thinking(delta) {
+    this.endSpeaking();
     if (!this.think) {
       const wrap = document.createElement("div");
       wrap.className = "thinking";
@@ -202,6 +216,7 @@ class TurnNode {
   }
 
   endThinking() {
+    this.endSpeaking();
     if (!this.think) return;
     const spin = this.think.head.querySelector(".spin");
     if (spin) spin.remove();
@@ -209,6 +224,7 @@ class TurnNode {
   }
 
   text(delta) {
+    this.endSpeaking();
     if (!this.textEl) {
       this.textEl = document.createElement("div");
       this.textEl.className = "md";
@@ -224,6 +240,7 @@ class TurnNode {
   }
 
   toolStart(ev) {
+    this.endSpeaking();
     const card = document.createElement("div");
     card.className = "tool";
     const head = document.createElement("button");
@@ -266,6 +283,7 @@ class TurnNode {
   }
 
   error(message) {
+    this.endSpeaking();
     const el = document.createElement("div");
     el.className = "err-note";
     el.textContent = message;
@@ -481,6 +499,7 @@ async function refreshState() {
   $("keyWarn").hidden = state.hasKey;
   $("emptyCwd").textContent = data.cwd;
   renderSessions(data.sessions);
+  loadGroups();
   const current = data.sessions.find((s) => s.id === state.id);
   if (current) $("title").textContent = current.title;
   return data;
@@ -489,6 +508,13 @@ async function refreshState() {
 async function openSession(id) {
   const data = await api(`/api/session?id=${encodeURIComponent(id)}`);
   closeStream();
+  stopApprovalPolling();
+  closeGroupStream();
+  stopGroupApprovalPolling();
+  state.mode = "chat";
+  state.groupId = null;
+  $("members").hidden = true;
+  input.placeholder = "Message…";
   state.id = data.session.id;
   state.seq = data.total;
   view.reset();
@@ -536,18 +562,35 @@ async function newSession() {
 
 /* ---------------------------------------------------------------- send/stop */
 
-function setBusy(busy) {
-  state.busy = busy;
+function isBusy() {
+  return state.mode === "group" ? state.groupBusy : state.busy;
+}
+
+function syncSendBtn() {
+  const busy = isBusy();
   sendBtn.classList.toggle("stop", busy);
   sendBtn.textContent = busy ? "■" : "↑";
   sendBtn.title = busy ? "Stop" : "Send (⏎)";
   sendBtn.disabled = false;
   $("status").textContent = busy ? "working…" : "ready";
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  syncSendBtn();
   if (busy) startApprovalPolling();
   else stopApprovalPolling();
 }
 
+function setGroupBusy(busy) {
+  state.groupBusy = busy;
+  syncSendBtn();
+  if (busy) startGroupApprovalPolling();
+  else stopGroupApprovalPolling();
+}
+
 async function send() {
+  if (state.mode === "group") return sendGroup();
   const prompt = input.value.trim();
   if (!prompt || state.busy || !state.id) return;
 
@@ -615,6 +658,11 @@ function closeStream() {
 }
 
 async function stop() {
+  if (state.mode === "group") {
+    if (!state.groupId) return;
+    await api("/api/groups/abort", { group: state.groupId }).catch(() => {});
+    return;
+  }
   if (!state.id) return;
   await api("/api/abort", { session: state.id }).catch(() => {});
 }
@@ -838,6 +886,7 @@ async function openSettings() {
   }
   loadSkills();
   loadModels();
+  loadBots();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -1169,7 +1218,7 @@ function setContextMeter(current, window) {
   if (current != null) ctxCurrent = current;
   if (window != null) ctxWindow = window;
   const meter = $("ctxMeter");
-  if (current == null || !window || !state.id) {
+  if (current == null || !window || (!state.id && !state.groupId)) {
     meter.hidden = true;
     return;
   }
@@ -1197,6 +1246,446 @@ function compressionNote(ev) {
   if (has1 && !has2) return `[工具输出已截断，${range}]`;
   const how = has1 && has2 ? `工具截断 + ${ev.summarized ? "摘要" : "折叠"}` : ev.summarized ? "LLM 摘要" : "确定性折叠";
   return `[上下文已压缩：${how}，${range}]`;
+}
+
+/* ------------------------------------------------------------------- bot mode */
+
+const BOT_COLORS = {
+  blue: "#3b82f6", violet: "#8b5cf6", green: "#16a34a", orange: "#f97316",
+  cyan: "#06b6d4", magenta: "#d946ef", red: "#ef4444", yellow: "#ca8a04",
+};
+const botColor = (name) => BOT_COLORS[name] || "#245bce";
+const botById = (id) => state.bots.find((b) => b.id === id) || { id, name: "bot", color: "blue" };
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+let editingBotId = null;
+let editingBotColor = "blue";
+
+/* ---- groups list (sidebar) ---- */
+function renderGroups(groups) {
+  state.groups = groups;
+  const list = $("groups");
+  list.textContent = "";
+  for (const g of groups) {
+    const row = document.createElement("div");
+    row.className = "group";
+    row.setAttribute("aria-current", String(state.mode === "group" && state.groupId === g.id));
+    row.innerHTML =
+      '<button class="group-main"><div class="group-title"></div><div class="group-meta"></div></button>' +
+      '<button class="group-del" title="删除这个群">×</button>';
+    row.querySelector(".group-title").textContent = g.name;
+    row.querySelector(".group-meta").innerHTML =
+      `${g.members.length} 成员 · ${fmtTime(g.created)}${g.running ? '<span class="group-dot"></span>' : ""}`;
+    row.querySelector(".group-main").onclick = () => { $("side").classList.remove("open"); openGroup(g.id); };
+    row.querySelector(".group-del").onclick = (e) => { e.stopPropagation(); deleteGroup(g); };
+    list.appendChild(row);
+  }
+}
+
+async function loadGroups() {
+  try {
+    const data = await api("/api/groups");
+    renderGroups(data.groups || []);
+  } catch {
+    /* sidebar group list is best-effort */
+  }
+}
+
+async function deleteGroup(g) {
+  if (!confirm(`删除群「${g.name}」？其记录将从 ~/.mini_agent/groups 移除。`)) return;
+  closeGroupStream();
+  await api("/api/groups/delete", { id: g.id }).catch(() => {});
+  await loadGroups();
+  if (state.mode === "group" && state.groupId === g.id) {
+    const data = await refreshState();
+    const next = data.sessions[0];
+    if (next) await openSession(next.id);
+    else await newSession();
+  }
+}
+
+/* ---- create group (inline editor) ---- */
+function openGroupEditor(open) {
+  const box = $("groupEdit");
+  box.hidden = !open;
+  $("groupErr").hidden = true;
+  if (!open) return;
+  $("groupName").value = "";
+  const pick = $("groupMembersPick");
+  pick.textContent = "";
+  for (const b of state.bots) {
+    const label = document.createElement("label");
+    label.className = "tool-opt";
+    label.innerHTML = '<input type="checkbox"><span><b></b><i></i></span>';
+    label.querySelector("input").value = b.id;
+    label.querySelector("b").textContent = b.name;
+    label.querySelector("i").textContent = b.role || "bot";
+    pick.appendChild(label);
+  }
+  $("groupName").focus();
+}
+
+function showGroupErr(text) {
+  const el = $("groupErr");
+  el.textContent = text || "";
+  el.hidden = !text;
+}
+
+async function createGroup() {
+  const name = $("groupName").value.trim();
+  if (!name) { showGroupErr("群名不能为空"); return; }
+  const members = [...$("groupMembersPick").querySelectorAll("input:checked")].map((i) => i.value);
+  if (!members.length) { showGroupErr("至少选一个成员"); return; }
+  if (members.length > 4) { showGroupErr("最多 4 个成员"); return; }
+  try {
+    const data = await api("/api/groups", { name, members });
+    openGroupEditor(false);
+    await loadGroups();
+    await openGroup(data.group.id);
+  } catch (err) {
+    showGroupErr(String(err.message || err));
+  }
+}
+
+/* ---- group chat view ---- */
+class GroupView {
+  constructor(list) { this.list = list; this.turn = null; }
+  reset() { this.turn = null; }
+  user(ev) {
+    this.reset();
+    const el = document.createElement("div");
+    el.className = "turn user";
+    const bubble = document.createElement("div");
+    bubble.className = "bubble";
+    bubble.textContent = ev.text;
+    el.appendChild(bubble);
+    this.list.appendChild(el);
+    scrollToBottom();
+  }
+  speakerStart(ev) {
+    const b = botById(ev.actor);
+    const name = ev.name || b.name;
+    this.turn = new TurnNode(this.list, false, { name, color: botColor(b.color) });
+  }
+  current() { return this.turn; }
+  speakerEnd() {
+    if (this.turn) this.turn.endSpeaking();
+    this.turn = null;
+  }
+}
+
+const groupView = new GroupView(chat);
+
+function handleGroupEvent(ev) {
+  switch (ev.type) {
+    case "user": groupView.user(ev); break;
+    case "speaker_start": groupView.speakerStart(ev); break;
+    case "speaker_end": groupView.speakerEnd(); break;
+    case "thinking_delta": groupView.current()?.thinking(ev.text); break;
+    case "text_delta": groupView.current()?.text(ev.text); break;
+    case "turn_end": groupView.current()?.endThinking(); break;
+    case "tool_start": groupView.current()?.toolStart(ev); break;
+    case "tool_end": groupView.current()?.toolEnd(ev); break;
+    case "error": groupView.current()?.error(ev.message); break;
+    case "context_trimmed": note(`[dropped ${ev.dropped} earlier messages to fit the context window]`); break;
+    case "context_compressed": note(compressionNote(ev)); break;
+    case "context_usage": setContextMeter(ev.current_tokens, ev.window_tokens); break;
+    case "agent_end":
+      groupView.current()?.endThinking();
+      if (ev.reason === "aborted") note("[aborted]");
+      else if (ev.reason === "max_turns") note("[stopped: max turns reached]");
+      break;
+  }
+}
+
+function renderMembers(memberIds) {
+  const box = $("memberChips");
+  box.textContent = "";
+  const ids = memberIds || state.groupMembers;
+  for (const id of ids) {
+    const b = botById(id);
+    const chip = document.createElement("button");
+    chip.className = "member-chip";
+    chip.innerHTML = `<span class="member-dot" style="background:${botColor(b.color)}"></span><span class="member-name">${esc(b.name)}</span>`;
+    chip.title = `@${b.name}`;
+    chip.onclick = () => mentionMember(b.name);
+    box.appendChild(chip);
+  }
+}
+
+function mentionMember(name) {
+  const token = `@${name}`;
+  const cur = input.value;
+  if (cur.includes(token)) {
+    input.value = cur.split(token).join("").replace(/\s{2,}/g, " ").trim();
+  } else {
+    input.value = (cur ? cur.replace(/\s*$/, "") + " " : "") + `${token} `;
+  }
+  autoGrow();
+  input.focus();
+}
+
+function parseMentions(text) {
+  const ids = [];
+  const seen = new Set();
+  const re = /@([^\s@，。:：]+)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const b = state.bots.find((x) => x.name === m[1]);
+    if (b && !seen.has(b.id)) { seen.add(b.id); ids.push(b.id); }
+  }
+  return ids;
+}
+
+async function openGroup(id) {
+  closeStream();
+  stopApprovalPolling();
+  closeGroupStream();
+  stopGroupApprovalPolling();
+  state.mode = "group";
+  state.groupId = id;
+  state.groupSeq = 0;
+  state.groupApprovalRid = null;
+  view.reset();
+  groupView.reset();
+  chat.textContent = "";
+  $("title").textContent = "群聊";
+  $("empty").hidden = true;
+  $("members").hidden = false;
+  input.placeholder = "Message @成员 …";
+  setGroupBusy(false);
+  const data = await api(`/api/groups/get?id=${encodeURIComponent(id)}`);
+  state.groupSeq = data.total;
+  state.groupMembers = data.group.members || [];
+  $("title").textContent = data.group.name;
+  await loadBots();
+  for (const ev of data.events) handleGroupEvent(ev);
+  scrollToBottom();
+  requestAnimationFrame(scrollToBottom);
+  if (data.group.running) subscribeGroup();
+  else setGroupBusy(false);
+}
+
+async function sendGroup() {
+  const prompt = input.value.trim();
+  if (!prompt || state.groupBusy || !state.groupId) return;
+  const mentions = parseMentions(prompt);
+  if (!mentions.length) {
+    note("请用 @ 选择要回答的成员");
+    return;
+  }
+  setGroupBusy(true);
+  try {
+    await api("/api/groups/chat", { group: state.groupId, prompt, mentions });
+    input.value = "";
+    autoGrow();
+    subscribeGroup();
+  } catch (err) {
+    setGroupBusy(false);
+    note(String(err.message || err));
+  }
+}
+
+let groupSource = null;
+
+function subscribeGroup() {
+  if (!state.groupId) return;
+  closeGroupStream();
+  setGroupBusy(true);
+  const since = state.groupSeq;
+  groupSource = new EventSource(`/api/groups/events?group=${encodeURIComponent(state.groupId)}&since=${since}`);
+  groupSource.onmessage = (e) => {
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    if (ev.type === "heartbeat") return;
+    if (ev.type === "stream_end") {
+      closeGroupStream();
+      setGroupBusy(false);
+      loadGroups().catch(() => {});
+      return;
+    }
+    if (typeof ev.seq === "number") {
+      if (ev.seq < state.groupSeq) return;
+      state.groupSeq = ev.seq + 1;
+    }
+    handleGroupEvent(ev);
+    scrollMaybe();
+  };
+  groupSource.onerror = () => {
+    if (groupSource && groupSource.readyState === EventSource.CLOSED) {
+      closeGroupStream();
+      setGroupBusy(false);
+      note("[stream closed — reload to re-attach]");
+    }
+  };
+}
+
+function closeGroupStream() {
+  if (groupSource) { groupSource.close(); groupSource = null; }
+}
+
+/* group approval (polling, like single chat) */
+let groupPollTimer = null;
+let groupApprovalEl = null;
+
+function startGroupApprovalPolling() {
+  stopGroupApprovalPolling();
+  groupPollTimer = setInterval(checkGroupApproval, 600);
+}
+function stopGroupApprovalPolling() {
+  if (groupPollTimer) clearInterval(groupPollTimer);
+  groupPollTimer = null;
+  if (groupApprovalEl) { groupApprovalEl.remove(); groupApprovalEl = null; }
+}
+async function checkGroupApproval() {
+  if (!state.groupBusy || !state.groupId || groupApprovalEl) return;
+  try {
+    const data = await api(`/api/groups/approval?group=${encodeURIComponent(state.groupId)}`);
+    if (data.approval && data.approval.rid !== state.groupApprovalRid) showGroupApproval(data.approval);
+  } catch {
+    /* transient: next tick */
+  }
+}
+function showGroupApproval(request) {
+  state.groupApprovalRid = request.rid;
+  const el = document.createElement("div");
+  el.className = "approval";
+  el.innerHTML =
+    '<div class="approval-q">某个成员想运行 shell 命令</div><code></code>' +
+    '<div class="approval-actions"><button class="btn primary">Run</button><button class="btn">Deny</button></div>';
+  el.querySelector("code").textContent = request.command;
+  const [runBtn, denyBtn] = el.querySelectorAll("button");
+  const answer = async (allow) => {
+    runBtn.disabled = denyBtn.disabled = true;
+    await api("/api/groups/approve", { group: state.groupId, rid: request.rid, allow }).catch(() => {});
+    el.remove();
+    groupApprovalEl = null;
+    if (!allow) note("[shell command denied]");
+  };
+  runBtn.onclick = () => answer(true);
+  denyBtn.onclick = () => answer(false);
+  groupApprovalEl = el;
+  chat.appendChild(el);
+  scrollToBottom();
+}
+
+/* ---- bots settings ---- */
+function renderBots(bots) {
+  const box = $("botList");
+  box.textContent = "";
+  if (!bots || !bots.length) {
+    const empty = document.createElement("div");
+    empty.className = "skill-empty";
+    empty.textContent = "还没有 bot。建一个来群聊。";
+    box.appendChild(empty);
+    return;
+  }
+  for (const b of bots) {
+    const item = document.createElement("div");
+    item.className = "bot-item";
+    item.innerHTML =
+      '<div class="bot-main">' +
+      `<div class="bot-name"><span class="member-dot" style="background:${botColor(b.color)}"></span>${esc(b.name)}</div>` +
+      `<div class="bot-desc">${esc(b.role || "")}</div>` +
+      "</div>" +
+      '<button class="bot-edit" title="编辑">✎</button>' +
+      '<button class="bot-del" title="删除">×</button>';
+    item.querySelector(".bot-edit").onclick = () => openBotEditor(b);
+    item.querySelector(".bot-del").onclick = () => deleteBot(b);
+    box.appendChild(item);
+  }
+}
+
+async function loadBots() {
+  try {
+    const data = await api("/api/bots");
+    state.bots = data.bots || [];
+  } catch {
+    state.bots = state.bots || [];
+  }
+  renderBots(state.bots);
+  if (state.mode === "group" && state.groupId) renderMembers(state.groupMembers);
+}
+
+function openBotEditor(bot) {
+  editingBotId = bot ? bot.id : null;
+  editingBotColor = bot ? (bot.color || "blue") : "blue";
+  $("botName").value = bot ? bot.name : "";
+  $("botRole").value = bot ? (bot.role || "") : "";
+  $("botPrompt").value = bot ? (bot.system_prompt || "") : "";
+  renderBotColors(editingBotColor);
+  $("botEdit").hidden = false;
+  $("botName").focus();
+}
+
+function renderBotColors(selected) {
+  const box = $("botColors");
+  box.textContent = "";
+  for (const name of Object.keys(BOT_COLORS)) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "bot-swatch" + (name === selected ? " sel" : "");
+    b.style.background = BOT_COLORS[name];
+    b.title = name;
+    b.onclick = () => { editingBotColor = name; renderBotColors(name); };
+    box.appendChild(b);
+  }
+}
+
+function setBotNote(text, kind) {
+  const el = $("botNote");
+  el.textContent = text || "";
+  el.className = `bot-note${kind ? ` ${kind}` : ""}`;
+  el.hidden = !text;
+}
+
+async function saveBot() {
+  const name = $("botName").value.trim();
+  if (!name) { setBotNote("名字不能为空", "bad"); return; }
+  const body = { name, role: $("botRole").value.trim(), system_prompt: $("botPrompt").value, color: editingBotColor };
+  if (editingBotId) body.id = editingBotId;
+  try {
+    const data = await api("/api/bots", body);
+    state.bots = data.bots || state.bots;
+    renderBots(state.bots);
+    $("botEdit").hidden = true;
+    setBotNote(`已保存「${name}」`, "ok");
+    await loadBots();
+  } catch (err) {
+    setBotNote(String(err.message || err), "bad");
+  }
+}
+
+async function deleteBot(bot) {
+  if (!confirm(`删除 bot「${bot.name}」？`)) return;
+  try {
+    const data = await api("/api/bots/delete", { id: bot.id });
+    state.bots = data.bots || [];
+    renderBots(state.bots);
+    setBotNote(`已删除「${bot.name}」`, "ok");
+    await loadBots();
+  } catch (err) {
+    setBotNote(String(err.message || err), "bad");
+  }
+}
+
+function wireBotMode() {
+  $("newGroupBtn").onclick = async () => { await loadBots(); openGroupEditor($("groupEdit").hidden); };
+  $("groupCancel").onclick = () => openGroupEditor(false);
+  $("groupCreate").onclick = () => createGroup();
+  $("groupName").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); createGroup(); }
+    if (e.key === "Escape") { e.preventDefault(); openGroupEditor(false); }
+  });
+  $("addBotBtn").onclick = () => openBotEditor(null);
+  $("botCancel").onclick = () => { $("botEdit").hidden = true; };
+  $("botSave").onclick = () => saveBot();
+  $("botName").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveBot(); }
+  });
+  $("botPrompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); saveBot(); }
+  });
 }
 
 /* ----------------------------------------------------------------------- ui */
@@ -1232,6 +1721,8 @@ function boot() {
   paintTheme();
   wireSettings();
   wireSkills();
+  wireBotMode();
+  loadBots();
 
   // quick toggle: flips to the opposite of what is on screen, leaving "system" behind
   $("themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
@@ -1255,7 +1746,7 @@ function boot() {
       openWorkspaceEditor(false);
     }
   });
-  sendBtn.onclick = () => (state.busy ? stop() : send());
+  sendBtn.onclick = () => (isBusy() ? stop() : send());
 
   input.addEventListener("input", autoGrow);
   input.addEventListener("keydown", (e) => {
@@ -1263,7 +1754,7 @@ function boot() {
       e.preventDefault();
       send();
     }
-    if (e.key === "Escape" && state.busy) {
+    if (e.key === "Escape" && isBusy()) {
       e.preventDefault();
       stop();
     }

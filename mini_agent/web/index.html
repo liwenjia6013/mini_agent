@@ -15,7 +15,25 @@
       <span class="brand-name">mini agent</span>
       <button class="icon" id="newBtn" title="New chat">+</button>
     </div>
-    <div class="sessions" id="sessions"></div>
+    <div class="side-scroll" id="sideScroll">
+      <div class="sessions" id="sessions"></div>
+      <div class="group-zone">
+        <div class="group-zone-head">
+          <span class="zone-label">群聊</span>
+          <button class="icon" id="newGroupBtn" title="新建群">+</button>
+        </div>
+        <div class="groups" id="groups"></div>
+        <div class="group-edit" id="groupEdit" hidden>
+          <input id="groupName" type="text" spellcheck="false" placeholder="群名" aria-label="群名" />
+          <div class="group-members-pick" id="groupMembersPick"></div>
+          <div class="group-edit-actions">
+            <button class="btn" id="groupCancel" type="button">Cancel</button>
+            <button class="btn primary" id="groupCreate" type="button">Create</button>
+          </div>
+          <div class="group-err" id="groupErr" hidden></div>
+        </div>
+      </div>
+    </div>
     <div class="side-foot">
       <div class="foot-label">workspace</div>
       <button class="foot-path" id="cwdSide" title="Switch workspace">—</button>
@@ -43,6 +61,11 @@
       <button class="icon" id="settingsBtn" title="Settings (⌘,)">⚙</button>
       <button class="icon" id="themeBtn" title="Toggle theme">◐</button>
     </header>
+
+    <div class="members" id="members" hidden>
+      <div class="members-label">成员</div>
+      <div class="members-chips" id="memberChips"></div>
+    </div>
 
     <div class="scroll" id="scroll">
       <div class="chat" id="chat"></div>
@@ -164,6 +187,35 @@
         </div>
         <div class="skill-list" id="skillList"></div>
         <div class="skill-note" id="skillNote" hidden></div>
+      </section>
+
+      <section class="sec">
+        <h3>Bots</h3>
+        <div class="bot-list" id="botList"></div>
+        <button class="btn" id="addBotBtn" type="button">新建 bot</button>
+        <div class="bot-edit" id="botEdit" hidden>
+          <label class="field">
+            <span>名字 <em>@mention 用，唯一</em></span>
+            <input id="botName" type="text" spellcheck="false" placeholder="米设">
+          </label>
+          <label class="field">
+            <span>角色</span>
+            <input id="botRole" type="text" spellcheck="false" placeholder="设计师">
+          </label>
+          <div class="field">
+            <span>人设 <em>system prompt，留空用默认</em></span>
+            <textarea id="botPrompt" rows="5" spellcheck="false" placeholder="你是…"></textarea>
+          </div>
+          <div class="field">
+            <span>颜色</span>
+            <div class="bot-colors" id="botColors"></div>
+          </div>
+          <div class="bot-edit-actions">
+            <button class="btn" id="botCancel" type="button">Cancel</button>
+            <button class="btn primary" id="botSave" type="button">Save</button>
+          </div>
+        </div>
+        <div class="bot-note" id="botNote" hidden></div>
       </section>
 
     </div>
