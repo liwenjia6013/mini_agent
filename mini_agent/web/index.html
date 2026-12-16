@@ -28,8 +28,12 @@
           <span class="zone-label">群聊</span>
           <div class="zone-actions">
             <button class="icon" id="botsBtn" title="Bots" aria-label="管理 Bots">🤖</button>
-            <button class="icon" id="newGroupBtn" title="新建群">+</button>
+            <button class="icon" id="addMenuBtn" title="新建" aria-haspopup="menu" aria-expanded="false">+</button>
             <button class="icon side-collapse" id="groupsToggle" type="button" title="折叠群聊" aria-expanded="true">▾</button>
+            <div class="add-menu" id="addMenu" role="menu" hidden>
+              <button class="add-menu-item" role="menuitem" data-add="bot" type="button">新建 bot</button>
+              <button class="add-menu-item" role="menuitem" data-add="group" type="button">新建群聊</button>
+            </div>
           </div>
         </div>
         <div class="groups" id="groups"></div>
@@ -211,7 +215,6 @@
     </header>
     <div class="bots-modal-body">
       <div class="bot-list" id="botList"></div>
-      <button class="btn" id="addBotBtn" type="button">新建 bot</button>
       <div class="bot-editor" id="botEdit" hidden>
         <label class="field">
           <span>名字 <em>@mention 用，唯一</em></span>

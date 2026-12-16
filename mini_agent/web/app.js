@@ -1021,6 +1021,7 @@ function wireSettings() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (addMenuOpen) { e.preventDefault(); closeAddMenu(); return; }
       if (botsModalOpen) { e.preventDefault(); closeBotsModal(); return; }
       if (settingsOpen) { e.preventDefault(); closeSettings(); return; }
     }
@@ -1741,18 +1742,12 @@ async function deleteBot(bot) {
 }
 
 function wireBotMode() {
-  $("newGroupBtn").onclick = async () => {
-    if (sideCollapsed.groups) toggleSideZone("groups");
-    await loadBots();
-    openGroupEditor($("groupEdit").hidden);
-  };
   $("groupCancel").onclick = () => openGroupEditor(false);
   $("groupCreate").onclick = () => createGroup();
   $("groupName").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); createGroup(); }
     if (e.key === "Escape") { e.preventDefault(); openGroupEditor(false); }
   });
-  $("addBotBtn").onclick = () => openBotEditor(null);
   $("botCancel").onclick = () => { $("botEdit").hidden = true; };
   $("botSave").onclick = () => saveBot();
   $("botName").addEventListener("keydown", (e) => {
@@ -1782,6 +1777,55 @@ function wireBotsModal() {
   for (const el of document.querySelectorAll("[data-bots-close]")) {
     el.addEventListener("click", () => closeBotsModal());
   }
+}
+
+/* ---- add menu (+ dropdown) ---- */
+let addMenuOpen = false;
+
+function openAddMenu() {
+  const btn = $("addMenuBtn");
+  const r = btn.getBoundingClientRect();
+  const menu = $("addMenu");
+  menu.style.top = `${r.bottom + 4}px`;
+  menu.style.left = `${r.left}px`;
+  menu.hidden = false;
+  addMenuOpen = true;
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function closeAddMenu() {
+  addMenuOpen = false;
+  $("addMenu").hidden = true;
+  $("addMenuBtn").setAttribute("aria-expanded", "false");
+}
+
+function toggleAddMenu() {
+  if (addMenuOpen) closeAddMenu();
+  else openAddMenu();
+}
+
+async function openNewGroup() {
+  if (sideCollapsed.groups) toggleSideZone("groups");
+  await loadBots();
+  openGroupEditor($("groupEdit").hidden);
+}
+
+function wireAddMenu() {
+  $("addMenuBtn").onclick = () => toggleAddMenu();
+  for (const item of document.querySelectorAll(".add-menu-item")) {
+    item.onclick = () => {
+      const action = item.dataset.add;
+      closeAddMenu();
+      if (action === "bot") { openBotsModal(); openBotEditor(null); }
+      else if (action === "group") openNewGroup();
+    };
+  }
+  document.addEventListener("click", (e) => {
+    if (!addMenuOpen) return;
+    if (e.target.closest(".add-menu") || e.target.closest("#addMenuBtn")) return;
+    closeAddMenu();
+  });
+  document.addEventListener("scroll", () => { if (addMenuOpen) closeAddMenu(); }, true);
 }
 
 /* ----------------------------------------------------------------- @mention */
@@ -1953,6 +1997,7 @@ function boot() {
   wireSkills();
   wireBotMode();
   wireBotsModal();
+  wireAddMenu();
   wireMention();
   wireSideCollapse();
   loadBots();

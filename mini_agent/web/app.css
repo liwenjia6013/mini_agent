@@ -710,3 +710,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .bots-modal-body { flex: 1; overflow-y: auto; padding: 16px 20px 20px; }
 .bot-skills { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .bot-skills-empty { font: 12px/1.6 var(--ui); color: var(--text-dim); padding: 4px 2px; }
+
+/* ------------------------------------------------------------ add menu */
+.add-menu {
+  position: fixed; z-index: 30; min-width: 132px;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: var(--shadow); padding: 4px; display: flex; flex-direction: column;
+}
+.add-menu[hidden] { display: none; }
+.add-menu-item {
+  display: block; width: 100%; border: 0; background: transparent; text-align: left;
+  padding: 7px 10px; border-radius: 6px; font-size: 12.5px; color: var(--text); cursor: pointer;
+}
+.add-menu-item:hover { background: var(--bg-hover); }
