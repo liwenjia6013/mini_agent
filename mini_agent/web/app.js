@@ -1800,7 +1800,6 @@ function closeBotsModal() {
 }
 
 function wireBotsModal() {
-  $("botsBtn").onclick = () => openBotsModal();
   for (const el of document.querySelectorAll("[data-bots-close]")) {
     el.addEventListener("click", () => closeBotsModal());
   }
