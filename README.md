@@ -15,10 +15,16 @@ mini_agent/
   cli.py         CLI logic (REPL / one-shot / --json JSONL)
   web.py         Web UI feature code (settings / Session / Handler)
   web_server.py  Web server launcher (serve / main)
+  tray.py        Windows system tray (ctypes-only, import-safe elsewhere)
+  manage_tools.py  main-agent tools to create bots/groups in chat
+  approval.py    shared bash-approval handle
   __main__.py    thin CLI entry (→ cli.main)
   web/           index.html / app.css / app.js — no build step, no framework
-tests/           fake-SSE-server end-to-end checks (6 suites, 181 checks)
+tests/           fake-SSE-server end-to-end checks (9 suites, 229 checks)
 ```
+
+Windows 托盘版见 [BUILD.md](BUILD.md)：`mini_agent_tray.exe`（无黑框、通知区图标、单实例、
+端口回退、开机自启），`run_tray.py` + `mini_agent/tray.py` 实现。
 
 ## Use
 
