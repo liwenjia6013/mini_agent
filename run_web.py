@@ -14,7 +14,6 @@ from __future__ import annotations
 import errno
 import os
 import sys
-import webbrowser
 
 # Running as a script (not a module) and not frozen: put the repo root on sys.path
 # so `mini_agent` resolves. Frozen builds have the package bundled already.
@@ -22,6 +21,7 @@ if __package__ in (None, "") and not getattr(sys, "frozen", False):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mini_agent import web_server  # noqa: E402
+from mini_agent.appwindow import open_app_window  # noqa: E402
 from mini_agent.config import model_config  # noqa: E402
 
 
@@ -51,7 +51,7 @@ def main() -> int:
     print(f"浏览器已打开：{url}", flush=True)
     print("按 Ctrl+C 退出。", flush=True)
     try:
-        webbrowser.open(url)
+        open_app_window(url)
     except Exception:  # noqa: BLE001 - the server must not die if the browser cannot open
         pass
 

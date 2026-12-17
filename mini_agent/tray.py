@@ -10,7 +10,6 @@ import ctypes
 import os
 import sys
 import threading
-import webbrowser
 
 _WINDOWS = sys.platform == "win32"
 
@@ -273,7 +272,9 @@ def run(url: str, icon_path: str | None = None, on_quit=None) -> None:
         hicon = user32.LoadIconW(None, IDI_APPLICATION)
 
     def open_ui() -> None:
-        threading.Thread(target=lambda: webbrowser.open(state["url"]), daemon=True).start()
+        from . import appwindow
+
+        threading.Thread(target=lambda: appwindow.open_app_window(state["url"]), daemon=True).start()
 
     def add_icon(hwnd) -> None:
         nid = NOTIFYICONDATAW()

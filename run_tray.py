@@ -97,9 +97,8 @@ def main() -> int:
     try:
         import errno
         import threading
-        import webbrowser
 
-        from mini_agent import tray, web_server
+        from mini_agent import appwindow, tray, web_server
 
         if not tray.acquire_single_instance():
             # another instance is already running: open its UI and leave
@@ -130,7 +129,7 @@ def main() -> int:
 
         if first_run_pending():
             try:
-                webbrowser.open(url)
+                appwindow.open_app_window(url)
             except Exception:  # noqa: BLE001 - a missing browser must not kill the tray
                 pass
             mark_first_run_done()
