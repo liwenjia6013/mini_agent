@@ -879,3 +879,20 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .secret-note[hidden] { display: none; }
 .secret-note.ok { color: var(--verb); }
 .secret-note.bad { color: var(--danger); }
+
+/* ------------------------------------------------------- ask_user card */
+.ask-card {
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  background: var(--tool-bg); border-radius: 10px;
+  padding: 11px 13px; margin-bottom: 10px;
+}
+.ask-question { font-size: 12.5px; color: var(--text); margin-bottom: 8px; overflow-wrap: anywhere; }
+.ask-options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.ask-input-row { display: flex; gap: 7px; }
+.ask-input {
+  flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--bg); color: var(--text); font: 12.5px/1.55 var(--mono);
+  padding: 6px 9px; outline: 0;
+}
+.ask-input:focus { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.ask-input:disabled { opacity: .6; }

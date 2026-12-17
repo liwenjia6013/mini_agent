@@ -46,6 +46,7 @@ from . import jobs as jobs_mod
 from . import webtools as webtools_mod
 from . import mcp as mcp_mod
 from . import secrets as secrets_mod
+from . import ask as ask_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -325,18 +326,20 @@ def _secret_tools() -> list[dict]:
     return secrets_mod.build_secret_tools(_secrets())
 
 
-def _session_tools(base_tools: list[dict], session_id: str | None = None) -> list[dict]:
-    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web + mcp + secrets."""
+def _session_tools(base_tools: list[dict], session=None) -> list[dict]:
+    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web + mcp + secrets + ask_user."""
+    sid = session.id if session is not None else None
+    ask_tools = [ask_mod.build_ask_tool(session)] if session is not None else []
     return (_effective_tools(base_tools) + _manage_tools() + _memory_tools()
-            + _schedule_tools(session_id) + jobs_mod.build_job_tools() + webtools_mod.build_web_tools()
-            + mcp_mod.build_mcp_tools(_groups_base()) + _secret_tools())
+            + _schedule_tools(sid) + jobs_mod.build_job_tools() + webtools_mod.build_web_tools()
+            + mcp_mod.build_mcp_tools(_groups_base()) + _secret_tools() + ask_tools)
 
 
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
     """Recompose the system prompt and tool list. A running turn picks the new value up
     on its next model call — the run itself is never interrupted."""
     session.agent.system_prompt = base_prompt
-    session.agent.use_tools(_session_tools(base_tools, session.id))
+    session.agent.use_tools(_session_tools(base_tools, session))
     if session.agent.messages:
         session.agent.messages[0]["content"] = _effective_prompt(base_prompt)
 
@@ -428,6 +431,7 @@ class Session:
         self.created = time.time()
         self.events: list[dict] = []
         self.approval: _Approval | None = None
+        self.ask: ask_mod.Ask | None = None
         self.approve_shell = bool(config["ask_shell"]) if approve_shell is None else approve_shell
         self._run_slot = threading.Lock()  # non-blocking acquire = "am I busy?"
         self._running = threading.Event()
@@ -438,7 +442,7 @@ class Session:
             approve=self._approve,
             max_turns=int(config["max_turns"]),
             system_prompt=_effective_prompt(config["system_prompt"]),
-            tools=_session_tools(build_tools(config["tools"]), self.id),
+            tools=_session_tools(build_tools(config["tools"]), self),
             context_window=int(config["context_window"]),
             summarize=bool(config["summarize"]),
         )
@@ -561,6 +565,9 @@ class Session:
         if self.approval and not self.approval.done.is_set():
             self.approval.allow = False
             self.approval.done.set()
+        if self.ask and not self.ask.done.is_set():
+            self.ask.cancelled = True
+            self.ask.done.set()
 
     def _approve(self, name: str, args: dict) -> bool:
         """Block the tool thread until the page answers, so bash is never a leap of faith."""
@@ -831,6 +838,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/session": self._get_session_route,
             "/api/events": self._get_events,
             "/api/approval": self._get_approval,
+            "/api/ask": self._get_ask,
             "/api/skills": self._get_skills,
             "/api/skills/read": self._get_skills_read,
             "/api/bots": self._get_bots,
@@ -891,6 +899,30 @@ class Handler(BaseHTTPRequestHandler):
         request = session.approval if session else None
         pending = {"rid": request.rid, "command": request.command} if request else None
         return self._json({"approval": pending})
+
+    def _get_ask(self, query) -> None:
+        session = _get_session((query.get("session") or [""])[0])
+        ask = session.ask if session else None
+        if ask is None or ask.done.is_set():
+            return self._json({"ask": None})
+        return self._json({"ask": {"rid": ask.rid, "question": ask.question, "options": ask.options}})
+
+    def _post_ask_answer(self, body) -> None:
+        session = _get_session(body.get("session"))
+        if not session:
+            return self._json({"error": "no such session"}, 404)
+        ask = session.ask
+        if ask is None or ask.done.is_set():
+            return self._json({"error": "no pending question", "code": "stale"}, 409)
+        if ask.rid != body.get("rid"):
+            return self._json({"error": "stale question", "code": "stale"}, 409)
+        answer = str(body.get("answer") or "").strip()
+        if not answer:
+            return self._json({"error": "answer 不能为空"}, 400)
+        ask.answer = answer
+        ask.done.set()
+        session.ask = None
+        return self._json({"ok": True})
 
     def _get_skills(self, query) -> None:
         return self._json({"skills": skills_mod.list_skills(_skills_dir(), _skills_state_path())})
@@ -1031,6 +1063,9 @@ class Handler(BaseHTTPRequestHandler):
                 request.done.set()
                 return self._json({"ok": True})
             return self._json({"ok": False, "error": "stale approval"}, 409)
+
+        if url.path == "/api/ask/answer":
+            return self._post_ask_answer(body)
 
         return self._json({"error": "not found"}, 404)
 

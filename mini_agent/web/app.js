@@ -6,7 +6,7 @@ const scroller = $("scroll");
 const input = $("input");
 const sendBtn = $("sendBtn");
 
-const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
+const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
 
 /* ------------------------------------------------------------------ markdown */
 
@@ -724,10 +724,11 @@ async function stop() {
 
 let pollTimer = null;
 let approvalEl = null;
+let askEl = null;
 
 function startApprovalPolling() {
   stopApprovalPolling();
-  pollTimer = setInterval(checkApproval, 600);
+  pollTimer = setInterval(() => { checkApproval(); checkAsk(); }, 600);
 }
 function stopApprovalPolling() {
   if (pollTimer) clearInterval(pollTimer);
@@ -736,6 +737,11 @@ function stopApprovalPolling() {
     approvalEl.remove();
     approvalEl = null;
   }
+  if (askEl) {
+    askEl.remove();
+    askEl = null;
+  }
+  state.askRid = null;
 }
 
 async function checkApproval() {
@@ -769,6 +775,64 @@ function showApproval(request) {
   approvalEl = el;
   chat.appendChild(el);
   scrollToBottom();
+}
+
+async function checkAsk() {
+  if (!state.busy || !state.id || askEl) return;
+  try {
+    const data = await api(`/api/ask?session=${encodeURIComponent(state.id)}`);
+    if (data.ask && data.ask.rid !== state.askRid) showAsk(data.ask);
+  } catch {
+    /* transient: next tick */
+  }
+}
+
+function showAsk(request) {
+  state.askRid = request.rid;
+  const el = document.createElement("div");
+  el.className = "ask-card";
+  el.innerHTML =
+    '<div class="ask-question"></div>' +
+    '<div class="ask-options"></div>' +
+    '<div class="ask-input-row"><input class="ask-input" type="text" placeholder="或输入你的回答…"><button class="btn primary ask-submit" type="button">提交</button></div>';
+  el.querySelector(".ask-question").textContent = request.question || "";
+  const optsBox = el.querySelector(".ask-options");
+  for (const opt of request.options || []) {
+    const btn = document.createElement("button");
+    btn.className = "btn ask-opt";
+    btn.type = "button";
+    btn.textContent = opt;
+    btn.onclick = () => answerAsk(el, request.rid, opt);
+    optsBox.appendChild(btn);
+  }
+  const input = el.querySelector(".ask-input");
+  const submitAnswer = () => {
+    const val = input.value.trim();
+    if (!val) return;
+    answerAsk(el, request.rid, val);
+  };
+  el.querySelector(".ask-submit").onclick = submitAnswer;
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submitAnswer(); }
+  });
+  askEl = el;
+  chat.appendChild(el);
+  scrollToBottom();
+}
+
+async function answerAsk(el, rid, answer) {
+  for (const b of el.querySelectorAll("button")) b.disabled = true;
+  el.querySelector(".ask-input").disabled = true;
+  try {
+    await api("/api/ask/answer", { session: state.id, rid, answer });
+  } catch (err) {
+    el.remove();
+    if (askEl === el) askEl = null;
+    note(String(err.message || err));
+    return;
+  }
+  el.remove();
+  if (askEl === el) askEl = null;
 }
 
 /* ------------------------------------------------------------------ settings */

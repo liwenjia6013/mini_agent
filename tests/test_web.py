@@ -26,10 +26,12 @@ from mini_agent.schedule import SCHEDULE_TOOL_NAMES  # noqa: E402
 from mini_agent.jobs import JOB_TOOL_NAMES  # noqa: E402
 from mini_agent.webtools import WEB_TOOL_NAMES  # noqa: E402
 from mini_agent.secrets import SECRET_TOOL_NAMES  # noqa: E402
+from mini_agent.ask import ASK_TOOL_NAMES  # noqa: E402
 
 # tools the main agent always carries, regardless of the 7-tool settings switches
 _ALWAYS_TOOLS = (set(MANAGE_TOOL_NAMES) | set(MEMORY_TOOL_NAMES) | set(SCHEDULE_TOOL_NAMES)
-                 | set(JOB_TOOL_NAMES) | set(WEB_TOOL_NAMES) | set(SECRET_TOOL_NAMES))
+                 | set(JOB_TOOL_NAMES) | set(WEB_TOOL_NAMES) | set(SECRET_TOOL_NAMES)
+                 | set(ASK_TOOL_NAMES))
 
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 
