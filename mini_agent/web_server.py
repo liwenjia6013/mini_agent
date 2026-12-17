@@ -36,6 +36,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> 
             f"Use 127.0.0.1 or localhost."
         )
     _web._load_workspace(cwd or _web._workspace)
+    _web.secrets_mod.set_base_dir(_web._groups_base())
     _web._scan_sessions()
     _web._scan_groups()
     _web.skills_mod.list_skills(_web._skills_dir(), _web._skills_state_path())  # log invalid skills at boot

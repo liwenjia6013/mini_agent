@@ -940,6 +940,7 @@ async function openSettings() {
   }
   loadSkills();
   loadSchedules();
+  loadSecrets();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -1332,6 +1333,87 @@ async function deleteSchedule(id) {
   } catch (err) {
     setSchedNote(String(err.message || err), "bad");
   }
+}
+
+/* ------------------------------------------------------------- secrets */
+
+function setSecretNote(text, kind) {
+  const el = $("secretNote");
+  el.textContent = text || "";
+  el.className = `secret-note${kind ? ` ${kind}` : ""}`;
+  el.hidden = !text;
+}
+
+function renderSecrets(secrets) {
+  const box = $("secretList");
+  box.textContent = "";
+  if (!secrets.length) {
+    const empty = document.createElement("div");
+    empty.className = "secret-empty";
+    empty.textContent = "还没有 secret";
+    box.appendChild(empty);
+    return;
+  }
+  for (const s of secrets) {
+    const item = document.createElement("div");
+    item.className = "secret-item";
+    item.innerHTML =
+      '<div class="secret-main">' +
+      `<div class="secret-name">${esc(s.name)}${s.hasValue ? ' <span class="secret-saved">已保存</span>' : ""}</div>` +
+      `<div class="secret-desc">${esc(s.description || "")}</div>` +
+      '</div>' +
+      '<button class="secret-del" title="删除" aria-label="删除这个 secret">×</button>';
+    item.querySelector(".secret-del").onclick = () => deleteSecret(s.name);
+    box.appendChild(item);
+  }
+}
+
+async function loadSecrets() {
+  try {
+    const data = await api("/api/secrets");
+    renderSecrets(data.secrets || []);
+  } catch (err) {
+    setSecretNote(`加载 secrets 失败：${err.message || err}`, "bad");
+  }
+}
+
+async function saveSecret() {
+  const name = $("secretName").value.trim();
+  const value = $("secretValue").value;
+  const description = $("secretDesc").value.trim();
+  if (!name) { setSecretNote("名字不能为空", "bad"); return; }
+  try {
+    await api("/api/secrets", { name, value, description });
+    $("secretName").value = "";
+    $("secretValue").value = "";
+    $("secretDesc").value = "";
+    setSecretNote(`已保存「${name}」`, "ok");
+    await loadSecrets();
+  } catch (err) {
+    setSecretNote(String(err.message || err), "bad");
+  }
+}
+
+async function deleteSecret(name) {
+  if (!confirm(`删除 secret「${name}」？`)) return;
+  setSecretNote("");
+  try {
+    await api("/api/secrets/delete", { name });
+    await loadSecrets();
+    setSecretNote(`已删除「${name}」`, "ok");
+  } catch (err) {
+    setSecretNote(String(err.message || err), "bad");
+  }
+}
+
+function wireSecrets() {
+  $("secretSave").onclick = () => saveSecret();
+  $("secretName").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); saveSecret(); }
+  });
+  $("secretValue").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); saveSecret(); }
+  });
 }
 
 /* ------------------------------------------------------- context compression */
@@ -2287,6 +2369,7 @@ function boot() {
   paintTheme();
   wireSettings();
   wireSkills();
+  wireSecrets();
   wireBotMode();
   wireBotsModal();
   wireAddMenu();

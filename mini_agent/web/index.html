@@ -206,6 +206,29 @@
       </section>
 
       <section class="sec">
+        <h3>Secrets</h3>
+        <div class="secret-list" id="secretList"></div>
+        <div class="secret-form">
+          <label class="field">
+            <span>名字 <em>大写 · GITHUB_TOKEN</em></span>
+            <input id="secretName" type="text" spellcheck="false" autocomplete="off" placeholder="GITHUB_TOKEN">
+          </label>
+          <label class="field">
+            <span>值 <em>只写不回显</em></span>
+            <input id="secretValue" type="password" spellcheck="false" autocomplete="off" placeholder="输入新值（不会回显）">
+          </label>
+          <label class="field">
+            <span>说明 <em>可选</em></span>
+            <input id="secretDesc" type="text" spellcheck="false" placeholder="用途说明">
+          </label>
+          <div class="secret-actions">
+            <button class="btn primary" id="secretSave" type="button">保存</button>
+          </div>
+        </div>
+        <div class="secret-note" id="secretNote" hidden></div>
+      </section>
+
+      <section class="sec">
         <h3>Skills</h3>
         <div class="skill-drop" id="skillDrop" role="button" tabindex="0" aria-label="上传 skill 压缩包">
           <input id="skillFile" type="file" accept=".zip,application/zip" hidden>

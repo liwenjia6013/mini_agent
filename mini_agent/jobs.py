@@ -34,11 +34,14 @@ def _decode(b: bytes) -> str:
     return b.decode("utf-8", "replace")
 
 
-def start(command: str, cwd: str, argv: list[str], kill_fn) -> dict:
+def start(command: str, cwd: str, argv: list[str], kill_fn, extra_env: dict | None = None) -> dict:
     """Spawn a background job and return its registry entry (status "running")."""
     jid = "j_" + uuid.uuid4().hex[:6]
     extra = {} if os.name == "nt" else {"start_new_session": True}
-    proc = subprocess.Popen(argv, cwd=cwd, env=os.environ.copy(), stdin=subprocess.DEVNULL,
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **extra)
     job = {"id": jid, "command": command, "cwd": cwd, "status": "running", "exit_code": None,
            "output": bytearray(), "truncated": False, "started": time.time(), "ended": None,

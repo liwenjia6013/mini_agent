@@ -23,6 +23,7 @@ from . import group_state as group_state_mod
 from . import jobs as jobs_mod
 from . import memory as memory_mod
 from . import mcp as mcp_mod
+from . import secrets as secrets_mod
 from . import skills as skills_mod
 from . import work_tools as work_tools_mod
 from . import webtools as webtools_mod
@@ -611,6 +612,7 @@ class GroupSession:
         tools += jobs_mod.build_job_tools()
         tools += webtools_mod.build_web_tools()
         tools += mcp_mod.build_mcp_tools(self.base_dir)
+        tools += secrets_mod.build_secret_tools(secrets_mod.SecretsStore(self.base_dir))
 
         # per-bot overrides: copy the shared model dict (never mutate it), then apply model /
         # reasoning_effort / work_dir when the bot sets them.

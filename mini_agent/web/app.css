@@ -848,3 +848,34 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .sched-note { font: 11.5px/1.6 var(--mono); color: var(--text-dim); margin-top: 10px; overflow-wrap: anywhere; }
 .sched-note[hidden] { display: none; }
 .sched-note.bad { color: var(--danger); }
+
+/* ------------------------------------------------------- secrets */
+.secret-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.secret-empty { font: 12px/1.6 var(--ui); color: var(--text-dim); padding: 4px 2px; }
+.secret-item {
+  display: flex; align-items: center; gap: 10px;
+  border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; background: var(--tool-bg);
+}
+.secret-main { flex: 1; min-width: 0; }
+.secret-name {
+  font: 600 12.5px/1.4 var(--mono); color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.secret-saved { font: 500 10px/1 var(--ui); color: var(--verb); margin-left: 6px; }
+.secret-desc {
+  font: 11.5px/1.45 var(--ui); color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.secret-del {
+  flex: 0 0 auto; border: 0; background: transparent; color: var(--text-dim);
+  font-size: 16px; line-height: 1; padding: 2px 5px; opacity: 0; border-radius: 6px;
+}
+.secret-item:hover .secret-del, .secret-del:focus-visible { opacity: 1; }
+.secret-del:hover { color: var(--danger); }
+@media (hover: none) { .secret-del { opacity: 1; } }
+.secret-form { border-top: 1px solid var(--border); padding-top: 10px; }
+.secret-actions { display: flex; justify-content: flex-end; }
+.secret-note { font: 11.5px/1.6 var(--mono); color: var(--text-dim); margin-top: 10px; overflow-wrap: anywhere; }
+.secret-note[hidden] { display: none; }
+.secret-note.ok { color: var(--verb); }
+.secret-note.bad { color: var(--danger); }

@@ -45,6 +45,7 @@ from . import schedule as schedule_mod
 from . import jobs as jobs_mod
 from . import webtools as webtools_mod
 from . import mcp as mcp_mod
+from . import secrets as secrets_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -316,11 +317,19 @@ def _schedule_tools(session_id: str | None) -> list[dict]:
     return schedule_mod.build_schedule_tools(_schedules(), session_id or "")
 
 
+def _secrets() -> secrets_mod.SecretsStore:
+    return secrets_mod.current_store()
+
+
+def _secret_tools() -> list[dict]:
+    return secrets_mod.build_secret_tools(_secrets())
+
+
 def _session_tools(base_tools: list[dict], session_id: str | None = None) -> list[dict]:
-    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web + mcp."""
+    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web + mcp + secrets."""
     return (_effective_tools(base_tools) + _manage_tools() + _memory_tools()
             + _schedule_tools(session_id) + jobs_mod.build_job_tools() + webtools_mod.build_web_tools()
-            + mcp_mod.build_mcp_tools(_groups_base()))
+            + mcp_mod.build_mcp_tools(_groups_base()) + _secret_tools())
 
 
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
@@ -826,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/skills/read": self._get_skills_read,
             "/api/bots": self._get_bots,
             "/api/schedules": self._get_schedules,
+            "/api/secrets": self._get_secrets,
             "/api/groups": self._get_groups,
             "/api/groups/get": self._get_group_get,
             "/api/groups/events": self._get_group_events,
@@ -914,6 +924,26 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": f"找不到定时任务：{sid}", "code": "not_found"}, 404)
         return self._json({"ok": True})
 
+    def _get_secrets(self, query) -> None:
+        return self._json({"secrets": _secrets().list_meta()})
+
+    def _post_secrets(self, body) -> None:
+        name = str(body.get("name") or "").strip()
+        value = str(body.get("value") or "")
+        description = str(body.get("description") or "").strip()
+        if not secrets_mod.validate_name(name):
+            return self._json({"error": f"非法密钥名：{name}（需大写字母开头、仅 A-Z0-9_、≤64）", "code": "bad_name"}, 400)
+        entry, err = _secrets().set(name, value, description or None)
+        if err:
+            return self._json({"error": err, "code": "bad_value"}, 400)
+        return self._json({"ok": True, "secrets": _secrets().list_meta()})
+
+    def _post_secrets_delete(self, body) -> None:
+        name = str(body.get("name") or "").strip()
+        if not _secrets().delete(name):
+            return self._json({"error": f"找不到密钥：{name}", "code": "not_found"}, 404)
+        return self._json({"ok": True})
+
     def _get_groups(self, query) -> None:
         with _groups_lock:
             live_infos = [g.info() for g in _groups.values()]
@@ -967,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/bots/delete": self._post_bots_delete,
             "/api/schedules/toggle": self._post_schedules_toggle,
             "/api/schedules/delete": self._post_schedules_delete,
+            "/api/secrets": self._post_secrets,
+            "/api/secrets/delete": self._post_secrets_delete,
             "/api/groups": self._post_groups,
             "/api/groups/update": self._post_groups_update,
             "/api/groups/delete": self._post_groups_delete,

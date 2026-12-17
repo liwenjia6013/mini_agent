@@ -10,6 +10,7 @@ import subprocess
 import time
 
 from . import jobs as jobs_mod
+from . import secrets as secrets_mod
 
 __all__ = [
     "TOOL_NAMES",
@@ -349,9 +350,10 @@ def _bash(args: dict, ctx) -> dict:
     cwd = args.get("cwd")
     cwd = _resolve(ctx.cwd, str(cwd)) if cwd else ctx.cwd
     argv = _shell_command(command)
+    secret_env = secrets_mod.current_store().get_env()
 
     if args.get("background"):
-        job = jobs_mod.start(command, cwd, argv, _kill_tree)
+        job = jobs_mod.start(command, cwd, argv, _kill_tree, extra_env=secret_env)
         return {
             "content": f"started background job {job['id']}: {command}",
             "details": {"jobId": job["id"], "background": True},
@@ -362,11 +364,13 @@ def _bash(args: dict, ctx) -> dict:
     # start_new_session puts the child in its own process group, which is what makes a
     # group-wide kill possible below. On Windows it is a no-op; taskkill handles that side.
     extra = {} if os.name == "nt" else {"start_new_session": True}
+    env = os.environ.copy()
+    env.update(secret_env)
     try:
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
-            env=os.environ.copy(),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
