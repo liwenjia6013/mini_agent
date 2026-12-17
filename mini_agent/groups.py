@@ -19,6 +19,7 @@ import uuid
 
 from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
+from . import group_state as group_state_mod
 from . import skills as skills_mod
 
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
@@ -294,6 +295,25 @@ class GroupSession:
         self._abort = threading.Event()
         self._current_agent: Agent | None = None
         self.deleted = False
+        # collaboration state: restored from the last `group_state` event on load
+        self.goal = None
+        self.tasks: list = []
+        self.todos: list = []
+        for ev in self.events:
+            if ev.get("type") == "group_state":
+                self.goal = ev.get("goal")
+                self.tasks = ev.get("tasks") or []
+                self.todos = ev.get("todos") or []
+
+    # ------------------------------------------------------- collaboration state
+    def _state_snapshot(self) -> dict:
+        return {"goal": self.goal, "tasks": self.tasks, "todos": self.todos}
+
+    def _set_state(self, new_state: dict) -> None:
+        self.goal = new_state["goal"]
+        self.tasks = new_state["tasks"]
+        self.todos = new_state["todos"]
+        self.record({"type": "group_state", **new_state})
 
     # ------------------------------------------------------------------ state
     def info(self) -> dict:
@@ -305,6 +325,9 @@ class GroupSession:
             "created": self.created,
             "running": self.is_running(),
             "messages": sum(1 for e in self.events if e.get("type") == "user"),
+            "goal": self.goal,
+            "tasks": self.tasks,
+            "todos": self.todos,
         }
 
     def is_running(self) -> bool:
@@ -391,6 +414,8 @@ class GroupSession:
         tools = [t for t in run_context["tools"] if t.get("name") != "skill"]
         if bot_skills:
             tools.append(skills_mod.create_skill_tool(skills_dir, allowed=bot_skills))
+        # Group collaboration tools are for group members only (never the main agent).
+        tools += group_state_mod.build_group_state_tools(self._state_snapshot, self._set_state)
 
         agent = Agent(
             model=run_context["model"],

@@ -6,7 +6,7 @@ const scroller = $("scroll");
 const input = $("input");
 const sendBtn = $("sendBtn");
 
-const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null };
+const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
 
 /* ------------------------------------------------------------------ markdown */
 
@@ -567,6 +567,8 @@ async function openSession(id) {
   state.mode = "chat";
   state.groupId = null;
   $("members").hidden = true;
+  state.groupCollab = { goal: null, tasks: [], todos: [] };
+  renderCollab();
   input.placeholder = "Message…";
   state.id = data.session.id;
   state.seq = data.total;
@@ -1402,6 +1404,46 @@ class GroupView {
 
 const groupView = new GroupView(chat);
 
+/* ---- delegate_work / note_bot event rendering ---- */
+function workStartNote(ev) {
+  const el = document.createElement("div");
+  el.className = "work-card";
+  el.innerHTML =
+    '<span class="work-tag">工单</span>' +
+    `<span class="work-id">#${esc(ev.id || "")}</span>` +
+    `<span class="work-path">${esc(ev.from_name || ev.from || "")} → ${esc(ev.to_name || ev.to || "")}</span>` +
+    `<span class="work-goal">${esc(ev.goal || "")}</span>`;
+  el.title = ev.goal || "";
+  chat.appendChild(el);
+  scrollMaybe();
+}
+
+function workEndNote(ev) {
+  const cancelled = ev.status === "cancelled";
+  const result = String(ev.result || "").trim();
+  const el = document.createElement("div");
+  el.className = "work-end" + (cancelled ? " cancelled" : "");
+  el.innerHTML =
+    `<span class="work-id">#${esc(ev.id || "")}</span>` +
+    `<span class="work-status">${cancelled ? "已取消" : "完成"}</span>` +
+    `<span class="work-by">${esc(ev.by_name || ev.by || "")}</span>` +
+    (!cancelled && result ? `<span class="work-result">${esc(clip(result, 200))}</span>` : "");
+  el.title = result || "";
+  chat.appendChild(el);
+  scrollMaybe();
+}
+
+function botNoteLine(ev) {
+  const el = document.createElement("div");
+  el.className = "work-note";
+  el.innerHTML =
+    `<span class="work-path">${esc(ev.from_name || ev.from || "")} → ${esc(ev.to_name || ev.to || "")}</span>` +
+    `<span class="work-note-text">${esc(ev.text || "")}</span>`;
+  el.title = ev.text || "";
+  chat.appendChild(el);
+  scrollMaybe();
+}
+
 function handleGroupEvent(ev) {
   switch (ev.type) {
     case "user": groupView.user(ev); break;
@@ -1417,12 +1459,109 @@ function handleGroupEvent(ev) {
     case "context_compressed": note(compressionNote(ev)); break;
     case "context_usage": groupView.current()?.setUsage(ev.current_tokens, ev.window_tokens); break;
     case "group_notice": note(ev.text); break;
+    case "group_state":
+      state.groupCollab = { goal: ev.goal || null, tasks: ev.tasks || [], todos: ev.todos || [] };
+      renderCollab();
+      break;
+    case "work_start": workStartNote(ev); break;
+    case "work_end": workEndNote(ev); break;
+    case "bot_note": botNoteLine(ev); break;
     case "agent_end":
       groupView.current()?.endThinking();
       if (ev.reason === "aborted") note("[aborted]");
       else if (ev.reason === "max_turns") note("[stopped: max turns reached]");
       break;
   }
+}
+
+/* ---- group collaboration panel ---- */
+const GOAL_STATUS_LABEL = { active: "进行中", paused: "暂停", completed: "已完成", stopped: "已停止" };
+const goalStatusLabel = (s) => GOAL_STATUS_LABEL[s] || s || "";
+const STAGE_STATUS_LABEL = { pending: "待办", current: "进行中", passed: "已通过" };
+
+function collabEl(tag, cls, text) {
+  const e = document.createElement(tag);
+  e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function renderGoal(goal) {
+  const sec = collabEl("div", "collab-sec");
+  sec.appendChild(collabEl("div", "collab-sec-title", "目标"));
+  sec.appendChild(collabEl("div", "collab-goal-title", goal.title || ""));
+  sec.appendChild(collabEl("div", "collab-goal-meta", `${goalStatusLabel(goal.status)} · 第 ${goal.stage || 0} / ${(goal.stages || []).length} 步`));
+  if (goal.objective) {
+    const kv = collabEl("div", "collab-kv");
+    kv.innerHTML = `<span class="collab-k">objective</span><span class="collab-v">${esc(goal.objective)}</span>`;
+    sec.appendChild(kv);
+  }
+  if (goal.acceptance) {
+    const kv = collabEl("div", "collab-kv");
+    kv.innerHTML = `<span class="collab-k">acceptance</span><span class="collab-v">${esc(goal.acceptance)}</span>`;
+    sec.appendChild(kv);
+  }
+  for (let i = 0; i < (goal.stages || []).length; i++) {
+    const st = goal.stages[i];
+    const stage = collabEl("div", "collab-stage" + (i + 1 === goal.stage ? " current" : ""));
+    const stageTitle = collabEl("div", "collab-stage-title");
+    if (st.status) stageTitle.appendChild(collabEl("span", `collab-stage-status s-${st.status}`, STAGE_STATUS_LABEL[st.status] || st.status));
+    stageTitle.appendChild(document.createTextNode(`步骤 ${i + 1} · ${st.title || ""}`));
+    stage.appendChild(stageTitle);
+    if (st.acceptance) stage.appendChild(collabEl("div", "collab-stage-acc", st.acceptance));
+    for (const t of st.tasks || []) {
+      stage.appendChild(collabEl("div", "collab-stage-task", `${t.bot || "?"} · ${t.task || ""} · ${t.status || ""}`));
+    }
+    sec.appendChild(stage);
+  }
+  return sec;
+}
+
+function renderTasks(tasks) {
+  const sec = collabEl("div", "collab-sec");
+  sec.appendChild(collabEl("div", "collab-sec-title", "任务板"));
+  for (const t of tasks) {
+    const row = collabEl("div", "collab-task");
+    row.innerHTML =
+      `<span class="collab-task-status">${esc(t.status || "open")}</span>` +
+      `<span class="collab-task-text">${esc(t.goal || t.text || "")}</span>` +
+      (t.progress ? `<span class="collab-task-meta">${esc(t.progress)}</span>` : "") +
+      (t.result ? `<span class="collab-task-meta">${esc(t.result)}</span>` : "");
+    sec.appendChild(row);
+  }
+  return sec;
+}
+
+function renderTodos(todos) {
+  const sec = collabEl("div", "collab-sec");
+  sec.appendChild(collabEl("div", "collab-sec-title", "待办"));
+  for (const t of todos) {
+    const row = document.createElement("label");
+    row.className = "collab-todo" + (t.done ? " done" : "");
+    row.innerHTML = `<input type="checkbox" ${t.done ? "checked" : ""} disabled><span>${esc(t.text || "")}</span>`;
+    sec.appendChild(row);
+  }
+  return sec;
+}
+
+function renderCollab() {
+  const { goal, tasks, todos } = state.groupCollab;
+  const has = goal || (tasks && tasks.length) || (todos && todos.length);
+  $("groupCollab").hidden = !has;
+  if (!has) return;
+  const body = $("collabBody");
+  body.textContent = "";
+  if (goal) body.appendChild(renderGoal(goal));
+  if (tasks && tasks.length) body.appendChild(renderTasks(tasks));
+  if (todos && todos.length) body.appendChild(renderTodos(todos));
+  $("collabStatus").textContent = goal ? `${goal.title || "目标"} · 第 ${goal.stage || 0} 步` : "";
+}
+
+function wireCollab() {
+  $("collabHead").onclick = () => {
+    const collapsed = $("groupCollab").classList.toggle("collapsed");
+    $("collabHead").setAttribute("aria-expanded", String(!collapsed));
+  };
 }
 
 function renderMembers(memberIds) {
@@ -1477,6 +1616,8 @@ async function openGroup(id) {
   state.groupId = id;
   state.groupSeq = 0;
   state.groupApprovalRid = null;
+  state.groupCollab = { goal: null, tasks: [], todos: [] };
+  renderCollab();
   view.reset();
   groupView.reset();
   chat.textContent = "";
@@ -1500,6 +1641,8 @@ async function openGroup(id) {
   $("title").textContent = data.group.name;
   await loadBots();
   for (const ev of data.events) handleGroupEvent(ev);
+  state.groupCollab = { goal: data.group.goal || null, tasks: data.group.tasks || [], todos: data.group.todos || [] };
+  renderCollab();
   scrollToBottom();
   requestAnimationFrame(scrollToBottom);
   if (data.group.running) subscribeGroup();
@@ -2029,6 +2172,7 @@ function boot() {
   wireBotMode();
   wireBotsModal();
   wireAddMenu();
+  wireCollab();
   wireMention();
   wireSideCollapse();
   loadBots();
