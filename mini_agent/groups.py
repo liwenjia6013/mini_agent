@@ -23,6 +23,7 @@ from . import group_state as group_state_mod
 from . import jobs as jobs_mod
 from . import memory as memory_mod
 from . import mcp as mcp_mod
+from . import permission as permission_mod
 from . import secrets as secrets_mod
 from . import skills as skills_mod
 from . import work_tools as work_tools_mod
@@ -626,6 +627,7 @@ class GroupSession:
             model=model,
             cwd=bot.get("work_dir") or self.cwd,
             approve=self._approve,
+            permission_mode=run_context.get("permission_mode") or "",
             max_turns=int(run_context["max_turns"]),
             system_prompt=bot.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
             tools=tools,
@@ -663,10 +665,14 @@ class GroupSession:
             self.approval.done.set()
 
     def _approve(self, name: str, args: dict) -> bool:
-        """Block the tool thread until the page answers, so bash is never a leap of faith."""
+        """Block the tool thread until the page answers, so a gated tool is never a leap of faith."""
         if not self.approve_shell:
             return True
-        request = Approval(uuid.uuid4().hex[:8], str(args.get("command", "")))
+        if name == "bash":
+            desc = str(args.get("command", ""))
+        else:
+            desc = f"{name} → {permission_mod.resolve_path(self.cwd, str(args.get('path', '') or ''))}"
+        request = Approval(uuid.uuid4().hex[:8], desc, tool=name)
         self.approval = request
         try:
             request.done.wait(timeout=APPROVAL_TIMEOUT)

@@ -6,7 +6,7 @@ const scroller = $("scroll");
 const input = $("input");
 const sendBtn = $("sendBtn");
 
-const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askRid: null, askShell: true, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
+const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askRid: null, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
 
 /* ------------------------------------------------------------------ markdown */
 
@@ -536,7 +536,6 @@ async function refreshState() {
   $("cwdSide").title = `Switch workspace — ${data.cwd}`;
   renderWorkspaceChips(data.workspaces || []);
   $("model").textContent = state.model || "model";
-  state.askShell = data.askShell !== false;
   state.hasKey = !!data.hasKey;
   state.tools = data.tools || [];
   $("keyWarn").hidden = state.hasKey;
@@ -649,7 +648,7 @@ async function send() {
 
   setBusy(true);
   try {
-    const res = await api("/api/chat", { session: state.id, prompt, approveShell: state.askShell });
+    const res = await api("/api/chat", { session: state.id, prompt });
     input.value = "";
     autoGrow();
     $("empty").hidden = true;
@@ -759,13 +758,21 @@ async function checkApproval() {
   }
 }
 
+function approvalQuestion(tool, group) {
+  if (tool === "write" || tool === "edit") {
+    return group ? "某个成员想修改文件" : "The agent wants to modify a file";
+  }
+  return group ? "某个成员想运行 shell 命令" : "The agent wants to run a shell command";
+}
+
 function showApproval(request) {
   state.approvalRid = request.rid;
   const el = document.createElement("div");
   el.className = "approval";
   el.innerHTML =
-    '<div class="approval-q">The agent wants to run a shell command</div><code></code>' +
+    '<div class="approval-q"></div><code></code>' +
     '<div class="approval-actions"><button class="btn primary">Run</button><button class="btn">Deny</button></div>';
+  el.querySelector(".approval-q").textContent = approvalQuestion(request.tool, false);
   el.querySelector("code").textContent = request.command;
   const [runBtn, denyBtn] = el.querySelectorAll("button");
   const answer = async (allow) => {
@@ -973,19 +980,8 @@ function renderToolOptions(names, enabled) {
     label.querySelector("input").checked = enabled.includes(name);
     label.querySelector("b").textContent = name;
     label.querySelector("i").textContent = TOOL_DESC[name] || "";
-    label.querySelector("input").onchange = syncAskShell;
     box.appendChild(label);
   }
-  syncAskShell();
-}
-
-/** The approval switch means nothing without bash, so grey it out with the tool. */
-function syncAskShell() {
-  const bash = [...$("setTools").querySelectorAll("label")].some(
-    (label) => label.querySelector("b").textContent === "bash" && label.querySelector("input").checked
-  );
-  $("setAskShell").disabled = !bash;
-  $("setAskShell").closest(".check").classList.toggle("off", !bash);
 }
 
 function fillSettings(s) {
@@ -996,7 +992,7 @@ function fillSettings(s) {
   $("setModelCustom").value = "";
   setModelOptions([], s.model || "");
   $("modelHint").textContent = "点 ↻ 从接入点获取模型列表";
-  $("setAskShell").checked = !!s.ask_shell;
+  $("setPermissionMode").value = s.permission_mode || "ask";
   $("setSummarize").checked = !!s.summarize;
   $("setApiKey").value = "";
   $("setApiKey").placeholder = s.hasKey ? `saved ${s.keyHint} — type to replace` : "sk-…";
@@ -1030,7 +1026,7 @@ function settingsBody() {
   const body = {};
   for (const [key, id] of Object.entries(settingsFields)) body[key] = $(id).value;
   body.model = modelSelectValue();
-  body.ask_shell = $("setAskShell").checked;
+  body.permission_mode = $("setPermissionMode").value;
   body.summarize = $("setSummarize").checked;
   body.tools = [...$("setTools").querySelectorAll("label")]
     .filter((label) => label.querySelector("input").checked)
@@ -2013,8 +2009,9 @@ function showGroupApproval(request) {
   const el = document.createElement("div");
   el.className = "approval";
   el.innerHTML =
-    '<div class="approval-q">某个成员想运行 shell 命令</div><code></code>' +
+    '<div class="approval-q"></div><code></code>' +
     '<div class="approval-actions"><button class="btn primary">Run</button><button class="btn">Deny</button></div>';
+  el.querySelector(".approval-q").textContent = approvalQuestion(request.tool, true);
   el.querySelector("code").textContent = request.command;
   const [runBtn, denyBtn] = el.querySelectorAll("button");
   const answer = async (allow) => {

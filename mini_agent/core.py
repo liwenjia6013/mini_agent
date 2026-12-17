@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
 from .llm import stream_chat
+from .permission import decide as permission_decide
+from .permission import LABELS as PERMISSION_LABELS
 
 __all__ = ["Agent", "ToolContext", "DEFAULT_SYSTEM_PROMPT", "parse_args"]
 
@@ -144,6 +146,7 @@ class Agent:
     max_turns: int = 40
     cwd: str = "."
     approve: Callable[[str, dict], bool] | None = None
+    permission_mode: str = ""
     context_window: int = WINDOW_DEFAULT
     summarize: bool = False
     messages: list[dict] = field(default_factory=list)
@@ -416,8 +419,22 @@ class Agent:
             return {"content": f"Invalid JSON arguments for {name}: {str(raw_args)[:200]}", "isError": True}
         if not isinstance(args, dict):
             return {"content": f"{name} expects a JSON object, got {type(args).__name__}", "isError": True}
+        # Permission gate: only write/edit/bash are ever gated; everything else is untouched.
+        approve = self.approve
+        if name in ("write", "edit", "bash") and self.permission_mode:
+            decision = permission_decide(self.permission_mode, name, args, self.cwd)
+            if decision == "deny":
+                label = PERMISSION_LABELS.get(self.permission_mode, self.permission_mode)
+                return {"content": f"权限模式为「{label}」，已拒绝 {name}", "isError": True}
+            if decision == "ask" and name in ("write", "edit"):
+                # write/edit have no approval path of their own: gate asks here.
+                if self.approve and not self.approve(name, args):
+                    return {"content": f"User declined to {name}", "isError": True}
+            if name == "bash" and decision == "allow":
+                # full mode: skip bash's own approval prompt (no double gate).
+                approve = None
         try:
-            result = tool["execute"](args, ToolContext(cwd=self.cwd, abort=abort, approve=self.approve))
+            result = tool["execute"](args, ToolContext(cwd=self.cwd, abort=abort, approve=approve))
             content = result.get("content")
             result["content"] = content if isinstance(content, str) else json.dumps(content)
             return result

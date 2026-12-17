@@ -173,9 +173,14 @@
           <span>Tools <em>offered to the model</em></span>
           <div class="tools" id="setTools"></div>
         </div>
-        <label class="check">
-          <input type="checkbox" id="setAskShell">
-          <span>Ask before running a shell command</span>
+        <label class="field">
+          <span>权限模式 <em>控制 Write / Edit / Bash</em></span>
+          <select id="setPermissionMode">
+            <option value="ask">审批（默认）— Write / Edit / Bash 都要确认</option>
+            <option value="workspace">工作区修改 — 工作区内 Write/Edit 直接改，区外与 Bash 要确认</option>
+            <option value="full">完全权限 — 全部放行，不弹确认</option>
+            <option value="deny">全禁止 — 只读：拒绝 Write / Edit / Bash</option>
+          </select>
         </label>
         <label class="check">
           <input type="checkbox" id="setSummarize">

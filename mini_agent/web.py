@@ -47,6 +47,7 @@ from . import webtools as webtools_mod
 from . import mcp as mcp_mod
 from . import secrets as secrets_mod
 from . import ask as ask_mod
+from . import permission as permission_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -92,6 +93,7 @@ def _defaults() -> dict:
         "max_turns": DEFAULT_MAX_TURNS,
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "ask_shell": True,
+        "permission_mode": "ask",
         "context_window": WINDOW_DEFAULT,
         "summarize": False,
         "tools": list(TOOL_NAMES),
@@ -134,6 +136,7 @@ def _settings_payload() -> dict:
         "max_turns": config["max_turns"],
         "system_prompt": config["system_prompt"],
         "ask_shell": bool(config["ask_shell"]),
+        "permission_mode": config["permission_mode"],
         "context_window": int(config["context_window"]),
         "summarize": bool(config["summarize"]),
         "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
@@ -183,6 +186,11 @@ def _clean_changes(body: dict) -> dict:
         changes["system_prompt"] = str(body["system_prompt"] or "").strip() or DEFAULT_SYSTEM_PROMPT
     if "ask_shell" in body:
         changes["ask_shell"] = bool(body["ask_shell"])
+    if "permission_mode" in body:
+        mode = str(body["permission_mode"] or "").strip()
+        if mode not in permission_mod.MODES:
+            raise ValueError(f"permission_mode must be one of {permission_mod.MODES}")
+        changes["permission_mode"] = mode
     if "context_window" in body:
         raw = body["context_window"]
         if raw in ("", None):
@@ -217,6 +225,7 @@ def _apply_settings() -> None:
         session.agent.max_turns = int(config["max_turns"])
         session.agent.context_window = int(config["context_window"])
         session.agent.summarize = bool(config["summarize"])
+        session.agent.permission_mode = config["permission_mode"]
         _rebuild_agent_surface(session, base_prompt, base_tools)
 
 
@@ -440,6 +449,7 @@ class Session:
             model=model or _model_from(config),
             cwd=cwd,
             approve=self._approve,
+            permission_mode=config["permission_mode"],
             max_turns=int(config["max_turns"]),
             system_prompt=_effective_prompt(config["system_prompt"]),
             tools=_session_tools(build_tools(config["tools"]), self),
@@ -570,10 +580,14 @@ class Session:
             self.ask.done.set()
 
     def _approve(self, name: str, args: dict) -> bool:
-        """Block the tool thread until the page answers, so bash is never a leap of faith."""
+        """Block the tool thread until the page answers, so a gated tool is never a leap of faith."""
         if not self.approve_shell:
             return True
-        request = _Approval(uuid.uuid4().hex[:8], str(args.get("command", "")))
+        if name == "bash":
+            desc = str(args.get("command", ""))
+        else:
+            desc = f"{name} → {permission_mod.resolve_path(self.cwd, str(args.get('path', '') or ''))}"
+        request = _Approval(uuid.uuid4().hex[:8], desc, tool=name)
         self.approval = request
         try:
             request.done.wait(timeout=APPROVAL_TIMEOUT)
@@ -763,6 +777,7 @@ def _group_run_context() -> dict:
         "context_window": int(config["context_window"]),
         "summarize": bool(config["summarize"]),
         "max_turns": int(config["max_turns"]),
+        "permission_mode": config["permission_mode"],
     }
 
 
@@ -897,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
     def _get_approval(self, query) -> None:
         session = _get_session((query.get("session") or [""])[0])
         request = session.approval if session else None
-        pending = {"rid": request.rid, "command": request.command} if request else None
+        pending = {"rid": request.rid, "command": request.command, "tool": request.tool} if request else None
         return self._json({"approval": pending})
 
     def _get_ask(self, query) -> None:
@@ -1000,7 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
     def _get_group_approval(self, query) -> None:
         group = _get_group((query.get("group") or [""])[0])
         request = group.approval if group else None
-        pending = {"rid": request.rid, "command": request.command} if request else None
+        pending = {"rid": request.rid, "command": request.command, "tool": request.tool} if request else None
         return self._json({"approval": pending})
 
     # ------------------------------------------------------------------- POST
@@ -1487,6 +1502,7 @@ def _state_payload() -> dict:
         "workspaces": _known_workspaces(),
         "model": config["model"],
         "askShell": bool(config["ask_shell"]),
+        "permissionMode": config["permission_mode"],
         "tools": [name for name in TOOL_NAMES if name in (config["tools"] or [])],
         "hasKey": bool(config.get("api_key")),
     }

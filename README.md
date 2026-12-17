@@ -88,6 +88,12 @@ in 30ms and 380 DOM nodes instead of 1.3s and 15,000.
 live sessions too, and **Test connection** makes one real call instead of pretending. The key
 never travels back to the browser — it only ever sees `••••1234`.
 
+**Permission mode** (four levels, global, applies live) gates only `write` / `edit` / `bash`:
+`完全权限 full` (everything allowed) · `工作区修改 workspace` (in-workspace write/edit allowed,
+outside → approval; bash → approval) · `审批 ask` (default; write/edit/bash all ask) ·
+`全禁止 deny` (write/edit/bash refused). Other tools (read/grep/find/ls and the memory/schedule/
+secrets/mcp/job/web tools) are never gated.
+
 **The model picker is a dropdown fed by the endpoint.** Opening Settings asks
 `GET {base_url}/models` (with the saved key) and offers what the gateway actually serves;
 `↻` re-fetches. A gateway that has no `/models`, answers HTML, or rejects the key shows the
