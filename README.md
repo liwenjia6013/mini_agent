@@ -117,6 +117,9 @@ the system prompt and the newest turns survive, and the kept suffix never starts
 message — that orphan is a 400 from every OpenAI-compatible API. Without this, a long enough
 chat gets a permanent rejection, and with sessions persisted there is no restart to clear it.
 
+**群聊可设一个主 Agent**（建群时或群聊顶部「主 Agent」下拉）：不 @ 任何人的消息直接交给它，
+它可以用 `delegate_work` 派工单、`@成员` 接龙并负责汇总；@ 了某人时仍由被 @ 的成员回答。
+
 ## Dropped vs. pi-agent-core
 
 | pi | here | why |

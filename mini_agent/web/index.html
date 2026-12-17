@@ -39,6 +39,9 @@
         <div class="group-edit" id="groupEdit" hidden>
           <input id="groupName" type="text" spellcheck="false" placeholder="群名" aria-label="群名" />
           <div class="group-members-pick" id="groupMembersPick"></div>
+          <select id="groupLeadPick" class="group-lead-pick" title="主 Agent（可选）" aria-label="主 Agent">
+            <option value="">主 Agent：无（要 @ 成员才答）</option>
+          </select>
           <div class="group-edit-actions">
             <button class="btn" id="groupCancel" type="button">Cancel</button>
             <button class="btn primary" id="groupCreate" type="button">Create</button>
@@ -85,6 +88,9 @@
     <div class="members" id="members" hidden>
       <div class="members-label">成员</div>
       <div class="members-chips" id="memberChips"></div>
+      <select id="groupLeadSel" class="group-lead-sel" title="主 Agent" aria-label="主 Agent">
+        <option value="">主 Agent：无</option>
+      </select>
     </div>
 
     <div class="collab" id="groupCollab" hidden>

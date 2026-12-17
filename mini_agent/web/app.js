@@ -6,7 +6,7 @@ const scroller = $("scroll");
 const input = $("input");
 const sendBtn = $("sendBtn");
 
-const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askRid: null, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
+const state = { cwd: "", model: "", sessions: [], id: null, busy: false, approvalRid: null, askRid: null, hasKey: false, tools: [], seq: 0, mode: "chat", groupId: null, groupBusy: false, groupSeq: 0, groups: [], bots: [], groupMembers: [], groupLead: "", groupApprovalRid: null, groupCollab: { goal: null, tasks: [], todos: [] } };
 
 /* ------------------------------------------------------------------ markdown */
 
@@ -1579,6 +1579,18 @@ function openGroupEditor(open) {
     label.querySelector("i").textContent = b.role || "bot";
     pick.appendChild(label);
   }
+  const leadPick = $("groupLeadPick");
+  leadPick.textContent = "";
+  const noneOpt = document.createElement("option");
+  noneOpt.value = "";
+  noneOpt.textContent = "主 Agent：无（要 @ 成员才答）";
+  leadPick.appendChild(noneOpt);
+  for (const b of state.bots) {
+    const opt = document.createElement("option");
+    opt.value = b.id;
+    opt.textContent = `主 Agent：${b.name}`;
+    leadPick.appendChild(opt);
+  }
   $("groupName").focus();
 }
 
@@ -1595,7 +1607,7 @@ async function createGroup() {
   if (!members.length) { showGroupErr("至少选一个成员"); return; }
   if (members.length > 4) { showGroupErr("最多 4 个成员"); return; }
   try {
-    const data = await api("/api/groups", { name, members });
+    const data = await api("/api/groups", { name, members, lead: $("groupLeadPick").value || "" });
     openGroupEditor(false);
     await loadGroups();
     await openGroup(data.group.id);
@@ -1847,11 +1859,47 @@ function renderMembers(memberIds) {
     const b = botById(id);
     const chip = document.createElement("button");
     chip.className = "member-chip";
-    chip.innerHTML = `<span class="member-dot" style="background:${botColor(b.color)}"></span><span class="member-name">${esc(b.name)}</span>`;
+    chip.innerHTML =
+      `<span class="member-dot" style="background:${botColor(b.color)}"></span><span class="member-name">${esc(b.name)}</span>` +
+      (id === state.groupLead ? '<span class="member-lead">主</span>' : "");
     chip.title = `@${b.name}`;
     chip.onclick = () => mentionMember(b.name);
     box.appendChild(chip);
   }
+  renderLeadSel();
+}
+
+function renderLeadSel() {
+  const sel = $("groupLeadSel");
+  sel.textContent = "";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "主 Agent：无";
+  sel.appendChild(none);
+  for (const id of state.groupMembers) {
+    const b = botById(id);
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = `主 Agent：${b.name}`;
+    sel.appendChild(opt);
+  }
+  sel.value = state.groupLead || "";
+}
+
+async function changeGroupLead(value) {
+  try {
+    const data = await api("/api/groups/update", { id: state.groupId, lead: value || "" });
+    state.groupLead = (data.group && data.group.lead) || "";
+    renderMembers();
+    updateGroupPlaceholder();
+  } catch (err) {
+    note(String(err.message || err));
+    renderMembers();
+  }
+}
+
+function updateGroupPlaceholder() {
+  input.placeholder = state.groupLead ? "不 @ 时由主 Agent 接" : "Message @成员 …";
 }
 
 function mentionMember(name) {
@@ -1891,6 +1939,7 @@ async function openGroup(id) {
   state.groupId = id;
   state.groupSeq = 0;
   state.groupApprovalRid = null;
+  state.groupLead = "";
   state.groupCollab = { goal: null, tasks: [], todos: [] };
   renderCollab();
   view.reset();
@@ -1899,7 +1948,7 @@ async function openGroup(id) {
   $("title").textContent = "群聊";
   $("empty").hidden = true;
   $("members").hidden = false;
-  input.placeholder = "Message @成员 …";
+  updateGroupPlaceholder();
   setGroupBusy(false);
   let data;
   try {
@@ -1913,7 +1962,9 @@ async function openGroup(id) {
   }
   state.groupSeq = data.total;
   state.groupMembers = data.group.members || [];
+  state.groupLead = data.group.lead || "";
   $("title").textContent = data.group.name;
+  updateGroupPlaceholder();
   await loadBots();
   for (const ev of data.events) handleGroupEvent(ev);
   state.groupCollab = { goal: data.group.goal || null, tasks: data.group.tasks || [], todos: data.group.todos || [] };
@@ -1928,7 +1979,7 @@ async function sendGroup() {
   const prompt = input.value.trim();
   if (!prompt || state.groupBusy || !state.groupId) return;
   const mentions = parseMentions(prompt);
-  if (!mentions.length) {
+  if (!mentions.length && !state.groupLead) {
     note("请用 @ 选择要回答的成员");
     return;
   }
@@ -2191,6 +2242,7 @@ async function deleteBot(bot) {
 function wireBotMode() {
   $("groupCancel").onclick = () => openGroupEditor(false);
   $("groupCreate").onclick = () => createGroup();
+  $("groupLeadSel").onchange = (e) => changeGroupLead(e.target.value);
   $("groupName").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); createGroup(); }
     if (e.key === "Escape") { e.preventDefault(); openGroupEditor(false); }

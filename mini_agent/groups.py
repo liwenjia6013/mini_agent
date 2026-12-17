@@ -198,29 +198,36 @@ def _normalize_members(member_ids, base_dir: str) -> list[str]:
     return seen
 
 
-def _group_preamble(bot: dict, member_names: dict) -> str:
+def _group_preamble(bot: dict, member_names: dict, lead: str = "") -> str:
     name = bot.get("name") or bot["id"]
     role = (bot.get("role") or "").strip()
     members = "、".join(member_names.get(mid, mid) for mid in member_names)
     role_part = f"（{role}）" if role else ""
+    lead_part = ""
+    if lead and bot["id"] == lead:
+        lead_part = ("你是本群主 Agent：用户不 @ 任何人时，消息会直接交给你。"
+                     "你可以用 delegate_work 给成员派工单，或用 @成员名 让 TA 接着回答，并负责汇总。")
     return (
         f"你是 {name}{role_part}，在一个群聊里。成员有：{members}。"
         f"别人的话以 [名字] 开头，你自己的话不需要前缀。只说你作为 {name} 该说的话。"
         f"你可以在回复里用 @成员名 让 TA 接着回答。"
+        + (f"\n{lead_part}" if lead_part else "")
     )
 
 
 def build_member_messages(bot: dict, member_names: dict, events: list[dict],
-                          skill_block_text: str = "", memory_block_text: str = "") -> list[dict]:
+                          skill_block_text: str = "", memory_block_text: str = "",
+                          lead: str = "") -> list[dict]:
     """Rebuild one bot's view of the shared transcript (before the current user message).
 
     bot: {id, name, role, system_prompt, skills}. member_names: {bot_id: name}.
     events: group events up to (not including) the current user message.
     skill_block_text / memory_block_text: optional blocks injected into the system prompt.
+    lead: optional lead-agent id — its member gets an extra routing hint.
     Own speeches -> assistant; other members' -> user with a `[name] ` prefix.
     """
     persona = (bot.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
-    system = f"{persona}\n\n{_group_preamble(bot, member_names)}"
+    system = f"{persona}\n\n{_group_preamble(bot, member_names, lead)}"
     if skill_block_text:
         system += "\n\n" + skill_block_text
     if memory_block_text:
@@ -299,12 +306,14 @@ class GroupSession:
     """
 
     def __init__(self, base_dir: str, gid: str, name: str, cwd: str, members: list[str],
-                 created: float | None = None, events: list[dict] | None = None) -> None:
+                 created: float | None = None, events: list[dict] | None = None,
+                 lead: str = "") -> None:
         self.base_dir = base_dir
         self.id = gid
         self.name = name
         self.cwd = cwd
         self.members = list(members)
+        self.lead = lead or ""
         self.created = created or time.time()
         self.events = events or []
         self.approval: Approval | None = None
@@ -458,6 +467,7 @@ class GroupSession:
             "name": self.name,
             "cwd": self.cwd,
             "members": self.members,
+            "lead": self.lead,
             "created": self.created,
             "running": self.is_running(),
             "messages": sum(1 for e in self.events if e.get("type") == "user"),
@@ -485,7 +495,7 @@ class GroupSession:
 
     def save_meta(self) -> None:
         self._append({"type": "_group", "name": self.name, "cwd": self.cwd,
-                      "members": self.members, "created": self.created})
+                      "members": self.members, "lead": self.lead, "created": self.created})
 
     # -------------------------------------------------------------- lifecycle
     def start(self, prompt: str, mentions: list[str], run_context: dict, bots: list[dict]) -> bool:
@@ -634,7 +644,7 @@ class GroupSession:
             context_window=int(run_context["context_window"]),
             summarize=bool(run_context["summarize"]),
         )
-        agent.messages = build_member_messages(bot, member_names, history, skill_block_text, memory_block_text)
+        agent.messages = build_member_messages(bot, member_names, history, skill_block_text, memory_block_text, lead=self.lead)
         self._current_agent = agent
         text_parts: list[str] = []
         reply = ""
@@ -709,6 +719,7 @@ def scan_groups(base_dir: str) -> dict[str, dict]:
             "name": first.get("name") or "",
             "cwd": first.get("cwd") or "",
             "members": members if isinstance(members, list) else [],
+            "lead": first.get("lead") or "",
             "created": float(first.get("created") or 0.0),
             "running": False,
             "messages": 0,
@@ -732,7 +743,7 @@ def load_group(base_dir: str, gid) -> GroupSession | None:
         except json.JSONDecodeError:
             continue  # a half-written last line: skip it, keep the rest
         if rec.get("type") == "_group":
-            meta.update({k: rec[k] for k in ("name", "cwd", "members", "created") if k in rec})
+            meta.update({k: rec[k] for k in ("name", "cwd", "members", "created", "lead") if k in rec})
         else:
             events.append(rec)
     members = meta.get("members")
@@ -743,20 +754,24 @@ def load_group(base_dir: str, gid) -> GroupSession | None:
         members=list(members) if isinstance(members, list) else [],
         created=float(meta.get("created") or time.time()),
         events=events,
+        lead=str(meta.get("lead") or ""),
     )
 
 
-def create_group(base_dir: str, name, member_ids, cwd: str) -> GroupSession:
+def create_group(base_dir: str, name, member_ids, cwd: str, lead=None) -> GroupSession:
     name = str(name or "").strip()
     if not name:
         raise GroupError("群名不能为空", "empty_name")
     members = _normalize_members(member_ids, base_dir)
-    session = GroupSession(base_dir, "g_" + uuid.uuid4().hex[:8], name, cwd, members)
+    lead = str(lead or "").strip()
+    if lead and lead not in members:
+        raise GroupError("主 Agent 必须是群成员", "bad_lead")
+    session = GroupSession(base_dir, "g_" + uuid.uuid4().hex[:8], name, cwd, members, lead=lead)
     session.save_meta()
     return session
 
 
-def update_group(base_dir: str, gid, name=None, member_ids=None) -> GroupSession:
+def update_group(base_dir: str, gid, name=None, member_ids=None, lead=None) -> GroupSession:
     session = load_group(base_dir, gid)
     if session is None:
         raise GroupError("群不存在", "not_found", 404)
@@ -767,6 +782,14 @@ def update_group(base_dir: str, gid, name=None, member_ids=None) -> GroupSession
         session.name = name
     if member_ids is not None:
         session.members = _normalize_members(member_ids, base_dir)
+        # a lead that is no longer a member is cleared, not left dangling
+        if session.lead and session.lead not in session.members:
+            session.lead = ""
+    if lead is not None:
+        lead = str(lead or "").strip()
+        if lead and lead not in session.members:
+            raise GroupError("主 Agent 必须是群成员", "bad_lead")
+        session.lead = lead
     session.save_meta()
     return session
 

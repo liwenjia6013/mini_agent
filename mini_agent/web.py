@@ -747,8 +747,8 @@ def _get_group(gid) -> "groups_mod.GroupSession | None":
     return session
 
 
-def _new_group(name, member_ids, cwd: str) -> "groups_mod.GroupSession":
-    session = groups_mod.create_group(_groups_base(), name, member_ids, cwd)
+def _new_group(name, member_ids, cwd: str, lead=None) -> "groups_mod.GroupSession":
+    session = groups_mod.create_group(_groups_base(), name, member_ids, cwd, lead=lead)
     with _groups_lock:
         _groups[session.id] = session
     return session
@@ -1197,15 +1197,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post_groups(self, body) -> None:
         try:
-            group = _new_group(body.get("name"), body.get("members"), _workspace)
+            group = _new_group(body.get("name"), body.get("members"), _workspace, lead=body.get("lead"))
         except groups_mod.GroupError as err:
             return self._group_error(err)
         return self._json({"ok": True, "group": group.info()}, 201)
 
     def _post_groups_update(self, body) -> None:
         try:
+            # lead is passed only when the key is present, so "" clears and absent = no change
+            lead = body.get("lead") if "lead" in body else None
             group = groups_mod.update_group(_groups_base(), body.get("id"),
-                                            body.get("name"), body.get("members"))
+                                            body.get("name"), body.get("members"), lead=lead)
         except groups_mod.GroupError as err:
             return self._group_error(err)
         with _groups_lock:
@@ -1310,7 +1312,11 @@ class Handler(BaseHTTPRequestHandler):
                 if m not in mentions:
                     mentions.append(m)
         if not mentions:
-            return self._json({"error": "请用 @ 选择要回答的成员", "code": "no_mentions"}, 400)
+            # no @: route to the lead agent if one is set and still a member
+            if group.lead and group.lead in set(group.members):
+                mentions = [group.lead]
+            else:
+                return self._json({"error": "请用 @ 选择要回答的成员", "code": "no_mentions"}, 400)
         member_set = set(group.members)
         if any(m not in member_set for m in mentions):
             return self._json({"error": "被 @ 的成员不在群里", "code": "bad_mention"}, 400)
