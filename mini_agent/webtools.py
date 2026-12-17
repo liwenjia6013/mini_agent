@@ -108,7 +108,14 @@ def _read_limited(resp, limit: int) -> tuple[bytes, bool]:
             break
         chunks.append(chunk)
         total += len(chunk)
-    return b"".join(chunks), total >= limit
+    # distinguish "exactly limit" from "over limit": one extra read settles it
+    over = False
+    if total >= limit:
+        try:
+            over = bool(resp.read(1))
+        except Exception:  # noqa: BLE001 - a stream that can't re-read is conservatively "over"
+            over = True
+    return b"".join(chunks), over
 
 
 # ------------------------------------------------------------------- fetch
@@ -136,10 +143,9 @@ def fetch(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> dict:
     with resp:
         status = resp.getcode() if hasattr(resp, "getcode") else getattr(resp, "status", 200)
         content_type = resp.headers.get("Content-Type", "") if hasattr(resp, "headers") else ""
+        if status >= 400:
+            return _err(f"HTTP {status}")
         body, over_limit = _read_limited(resp, MAX_FETCH_BYTES)
-
-    if status >= 400:
-        return _err(f"HTTP {status}")
 
     charset = _charset_from_header(content_type)
     if "html" in content_type.lower():
@@ -245,6 +251,7 @@ def build_web_tools() -> list[dict]:
             "description": (
                 "抓取一个 http(s) URL 并返回可读正文。HTML 会剥掉 script/style 转成纯文本；"
                 "非 HTML 直接返回原文。结果默认截断到 20000 字符（可用 max_chars 调，上限 100000）。"
+                "只用于抓取外部公开网页，不要抓 127.0.0.1/localhost 等本机或内网地址。"
             ),
             "parameters": {
                 "type": "object",

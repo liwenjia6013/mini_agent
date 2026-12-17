@@ -126,9 +126,17 @@ class ScheduleStore:
             tasks = self._load()
             for t in tasks:
                 if t["id"] == sid:
+                    if enabled and t.get("next_run") is None:
+                        if t["when"].get("type") == "once":
+                            # a completed once task: only resumable if its fixed time is still ahead
+                            nr = next_run(t["when"], time.time())
+                            if nr is None or nr <= time.time():
+                                self._save(tasks)
+                                return t  # enabled stays False → caller reports "cannot resume"
+                            t["next_run"] = nr
+                        else:
+                            t["next_run"] = next_run(t["when"], time.time())
                     t["enabled"] = bool(enabled)
-                    if enabled and t.get("next_run") is None and t["when"].get("type") != "once":
-                        t["next_run"] = next_run(t["when"], time.time())
                     self._save(tasks)
                     return t
         return None
@@ -232,6 +240,8 @@ def build_schedule_tools(store: ScheduleStore, session_id: str) -> list[dict]:
             t = store.toggle(sid, action == "resume")
             if t is None:
                 return _err(f"找不到定时任务：{sid}")
+            if action == "resume" and not t.get("enabled"):
+                return _err(f"该任务的时间已过，无法 resume")
             return {"content": json.dumps(t, ensure_ascii=False)}
         if action == "delete":
             if not store.delete(sid):

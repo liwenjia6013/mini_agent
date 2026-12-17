@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import fnmatch
-import locale
 import os
 import re
 import signal
@@ -11,6 +10,7 @@ import time
 
 from . import jobs as jobs_mod
 from . import secrets as secrets_mod
+from .encoding import decode_output as _decode_output
 
 __all__ = [
     "TOOL_NAMES",
@@ -247,54 +247,6 @@ def _shell_command(command: str) -> list[str]:
         # /d skips AutoRun registry scripts — without it a machine can inject commands into every call
         return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/c", command]
     return [os.environ.get("SHELL") or "/bin/sh", "-c", command]
-
-
-def _oem_codepage() -> str | None:
-    """The console (OEM) code page, which is not what locale.getpreferredencoding returns.
-
-    Those are two different numbers on Windows: ANSI 1252 / OEM 437 in English, and both 936 on
-    Chinese — which is why this broke silently for some users and not others. Under Python's
-    UTF-8 mode getpreferredencoding reports utf-8 regardless, so the OEM page has to be asked for.
-    """
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-
-        return f"cp{ctypes.windll.kernel32.GetOEMCP()}"
-    except (ImportError, AttributeError, OSError):
-        return None
-
-
-def _decode_output(raw: bytes, prefer_oem: bool = False) -> str:
-    """Decode a command's merged output, trying the likely encoding first.
-
-    The ordering is not cosmetic. GBK is *not* distinguishable from UTF-8 by validity alone:
-    「目录」 in cp936 is `C4 BF C2 BC`, which is also a perfectly legal UTF-8 sequence and
-    decodes to `Ŀ¼` without any error. So "try UTF-8, fall back on failure" silently produces
-    mojibake for exactly the case this is meant to fix — a Chinese Windows `dir`.
-
-    Which one to trust first therefore depends on who wrote the bytes:
-      * cmd.exe builtins (`dir`, `ver`, its error messages) speak the OEM page;
-      * bash, git, python, node and ripgrep all write UTF-8.
-    The shell we picked decides, so callers pass `prefer_oem` for cmd.exe.
-    """
-    if not raw:
-        return ""
-    if raw.isascii():
-        return raw.decode("ascii")  # identical under every candidate; skip the guessing
-    oem = _oem_codepage()
-    preferred = [oem, "utf-8"] if prefer_oem else ["utf-8", oem]
-    fallbacks = [locale.getpreferredencoding(False), "cp437", "latin-1"]
-    for encoding in [*preferred, *fallbacks]:
-        if not encoding:
-            continue
-        try:
-            return raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    # latin-1 decodes any byte, so this is unreachable in practice — but never raise from a tool
-    return raw.decode("utf-8", "replace")
 
 
 def _is_cmd(argv: list[str]) -> bool:

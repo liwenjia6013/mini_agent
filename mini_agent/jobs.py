@@ -8,12 +8,13 @@ an import cycle with tools.py.
 from __future__ import annotations
 
 import json
-import locale
 import os
 import subprocess
 import threading
 import time
 import uuid
+
+from .encoding import decode_output
 
 __all__ = ["JOB_TOOL_NAMES", "MAX_JOB_OUTPUT", "start", "list_jobs", "get_job",
            "job_output", "kill_job", "build_job_tools"]
@@ -23,15 +24,6 @@ MAX_JOB_OUTPUT = 256 * 1024  # 256KB
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
-
-
-def _decode(b: bytes) -> str:
-    for enc in ("utf-8", locale.getpreferredencoding(False), "cp936"):
-        try:
-            return b.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return b.decode("utf-8", "replace")
 
 
 def start(command: str, cwd: str, argv: list[str], kill_fn, extra_env: dict | None = None) -> dict:
@@ -67,10 +59,11 @@ def _reader(job: dict) -> None:
             chunk = _read_chunk(proc.stdout, 8192)
             if not chunk:
                 break
-            buf.extend(chunk)
-            if len(buf) > MAX_JOB_OUTPUT:
-                del buf[MAX_JOB_OUTPUT:]
-                job["truncated"] = True
+            with _jobs_lock:
+                buf.extend(chunk)
+                if len(buf) > MAX_JOB_OUTPUT:
+                    del buf[MAX_JOB_OUTPUT:]
+                    job["truncated"] = True
     except Exception:  # noqa: BLE001 - reading a killed child can raise; the wait() below settles it
         pass
     finally:
@@ -91,8 +84,8 @@ def _reader(job: dict) -> None:
 def list_jobs() -> list[dict]:
     with _jobs_lock:
         jobs = list(_jobs.values())
-    out = [{"id": j["id"], "status": j["status"], "command": j["command"],
-            "exit_code": j["exit_code"], "started": j["started"]} for j in jobs]
+        out = [{"id": j["id"], "status": j["status"], "command": j["command"],
+                "exit_code": j["exit_code"], "started": j["started"]} for j in jobs]
     out.sort(key=lambda x: x["started"])
     return out
 
@@ -109,25 +102,30 @@ def job_output(jid: str, wait: float = 0) -> dict | None:
     deadline = time.monotonic() + wait
     while job["status"] == "running" and time.monotonic() < deadline:
         time.sleep(0.05)
-    return {
-        "id": job["id"], "status": job["status"], "exit_code": job["exit_code"],
-        "command": job["command"], "output": _decode(bytes(job["output"])),
-        "truncated": job.get("truncated", False),
-    }
+    with _jobs_lock:
+        return {
+            "id": job["id"], "status": job["status"], "exit_code": job["exit_code"],
+            "command": job["command"], "output": decode_output(bytes(job["output"])),
+            "truncated": job.get("truncated", False),
+        }
 
 
 def kill_job(jid: str) -> dict | None:
     job = get_job(jid)
     if job is None:
         return None
-    if job["status"] == "running":
-        job["killed"] = True
+    with _jobs_lock:
+        should_kill = job["status"] == "running"
+        if should_kill:
+            job["killed"] = True
+            job["status"] = "killed"
+        status = job["status"]
+    if should_kill:
         try:
             job["kill_fn"](job["proc"])
         except Exception:  # noqa: BLE001
             pass
-        job["status"] = "killed"
-    return {"id": job["id"], "status": job["status"]}
+    return {"id": job["id"], "status": status}
 
 
 def build_job_tools() -> list[dict]:

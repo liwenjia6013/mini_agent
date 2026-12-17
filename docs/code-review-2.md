@@ -170,3 +170,41 @@
   - 米开 CR2-04（resume 死任务）、CR2-06（`_read_limited` 恰好上限）**已用只读脚本复现证实**。
   - `mcp.py close()` 已补关 stdin/stdout（`mcp.py:163-169`），米测上一轮观察到的 ResourceWarning 已不成立，未列。
 - **本轮只读**：未改任何业务代码；仅新增本文档。
+
+---
+
+## 修复状态（修复轮）
+
+> 修复轮分工：米开（后端 CR2-01~09、19）、米设（前端 CR2-10~14、20~22）、米测（补 CR2-15~18 测试盲点 + 回归 + 更新本文档）。
+
+| CR | 修复人 | 状态 | 回归测试 |
+|---|---|---|---|
+| CR2-01 MCP 死 client 重建 | 米开 | 已修（`_evict` 改为 `entry.get("client") is client` 比较，死 client 真被弹出） | `test_cr2_fixes.test_death_evicts` |
+| CR2-02 假唤醒超时 + `_send` 裸异常 | 米开 | 已修（`deadline` + `min(remaining,0.5)` + `except OSError→McpError`） | `test_cr2_fixes.test_timeout` |
+| CR2-03 缓存不失效 | 米开 | 已修（`_invalidate_if_changed` 按 mtime 清缓存） | 无专门用例（mtime 失效难确定性测） |
+| CR2-04 resume 死任务 | 米开 | 已修（重算 next_run / 过去则拒） | `test_cr2_fixes.test_resume_completed_once_rejected` / `test_resume_once_recomputes_when_at_future` |
+| CR2-05 空 stages complete | 米开 | 已修（`goal["stages"] and not all(...)`） | `test_cr2_fixes.test_complete_empty_stages_succeeds` |
+| CR2-06 恰好 2MB 误标 | 米开 | 已修（`resp.read(1)` 探测） | `test_cr2_fixes.test_read_limited_exactly_limit_not_over` |
+| CR2-07 先读体再判 400 | 米开 | 已修（status 判错挪到读体前） | `test_cr2_fixes.test_fetch_status_400_does_not_read_body` |
+| CR2-08 job_output 无锁读 | 米开 | 已修（读侧/写侧都加 `_jobs_lock`） | `test_cr2_fixes.test_kill_status_stable`（时序）+ 既有 jobs 用例 |
+| CR2-09 web_fetch loopback | 米开 | 已修（工具描述加「不要抓 loopback/内网」提示，不硬拦截） | 无（文档性） |
+| CR2-10 fmtNextRun 未 esc | 米设 | 已修（字符串分支 `esc(ts)`） | `test_cr2_fixes.test_frontend_fixes` |
+| CR2-11 fmtNextRun(0)=1970 | 米设 | 已修（`if (!ts) return "—"`） | 同上 |
+| CR2-12 answerAsk 失败删卡 | 米设 | 已修（catch 恢复按钮 + note，不删卡） | 同上（`回答失败`） |
+| CR2-13 轮询无去重 | 米设 | 已修（`approvalInFlight`/`askInFlight`） | 同上 |
+| CR2-14 a11y 不播报 | 米设 | 已修（ask-card `role="region"` + `aria-label`；工单卡 `role="status"`；collabBody `aria-live="polite"`） | `test_cr2_fixes.test_frontend_fixes` + `test_frontend_a11y_index_html` |
+| CR2-15 MCP 超时盲点 | 米测 | 已补测 | `test_cr2_fixes.test_timeout` |
+| CR2-16 2MB over_limit 盲点 | 米测 | 已补测 | `test_cr2_fixes.test_fetch_over_max_bytes_truncated` |
+| CR2-17 ask stale 盲点 | 米测 | 已补测 | `test_cr2_fixes.test_answer_then_answer_stale` / `test_answer_after_timeout_stale` |
+| CR2-18 jobs kill 时序盲点 | 米测 | 已补测 | `test_cr2_fixes.test_kill_status_stable` |
+| CR2-19 编码探测重复 | 米开 | 已修（新建 `encoding.py`，tools/jobs 复用） | `test_cr2_fixes.test_decode_output` / `test_tools_reuses_encoding` |
+| CR2-20 死变量 schedulesList | 米设 | 已修（删） | `test_cr2_fixes.test_frontend_fixes`（`assertNotIn`） |
+| CR2-21 setNote 重复 | 米设 | 已修（抽 `setListNote`） | 同上 |
+| CR2-22 列表样板重复 | 米设 | 已修（抽 `listDelBtn`，未强行抽 renderListRow——保持行为） | 同上 |
+
+### 发现的新问题（已解决）
+
+~~`mcp.py:36` `_evict` 是 no-op~~——已由米开修复（`entry.get("client") is client`），`test_death_evicts` 已去掉 `@expectedFailure` 转绿，CR2-01 现已真正生效。
+
+### 修复后全量结果（23 套）
+`test_mini_agent` 31 · `test_web` 28 · `test_skills` 52 · `test_context_compression` 24 · `test_models` 14 · `test_groups` 32 · `test_fixes` 16 · `test_manage_tools` 13 · `test_per_bot_skills` 19 · `test_tray` 19 · `test_group_state` 21 · `test_work_tools` 18 · `test_work_qa` 11 · `test_memory` 17 · `test_bot_config` 16 · `test_schedule` 26 · `test_jobs` 13 · `test_webtools` 20 · `test_mcp` 13 · `test_secrets` 18 · `test_ask` 16 · `test_appwindow` 12 · `test_cr2_fixes` 15 = **464 项全绿**。

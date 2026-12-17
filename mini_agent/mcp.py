@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 
 __all__ = ["MCP_TOOL_NAMES_PREFIX", "build_mcp_tools", "load_servers", "McpError"]
 
@@ -22,10 +23,37 @@ _CALL_TIMEOUT = 120
 
 _clients: dict[str, dict] = {}
 _clients_lock = threading.Lock()
+_mtimes: dict[str, float] = {}
 
 
 class McpError(Exception):
     pass
+
+
+def _evict(client: "_Client") -> None:
+    """Drop a dead/closed client from the cache so the next build re-handshakes."""
+    with _clients_lock:
+        entry = _clients.get(client.key)
+        if entry is not None and entry.get("client") is client:
+            _clients.pop(client.key, None)
+
+
+def _invalidate_if_changed(base_dir: str) -> None:
+    """Clear cached clients when mcp.json's mtime changes (config edit takes effect)."""
+    path = os.path.join(base_dir, "mcp.json")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        mt = -1.0
+    if _mtimes.get(base_dir, mt) != mt:
+        with _clients_lock:
+            for entry in _clients.values():
+                try:
+                    entry["client"].close()
+                except Exception:  # noqa: BLE001
+                    pass
+            _clients.clear()
+        _mtimes[base_dir] = mt
 
 
 def load_servers(base_dir: str) -> dict:
@@ -41,11 +69,12 @@ def load_servers(base_dir: str) -> dict:
 
 
 class _Client:
-    def __init__(self, name: str, command: str, args: list[str], env: dict) -> None:
+    def __init__(self, name: str, command: str, args: list[str], env: dict, key: str) -> None:
         self.name = name
         self.command = command
         self.args = list(args)
         self.env = env
+        self.key = key
         self.proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._next_id = 0
@@ -65,9 +94,14 @@ class _Client:
 
     def _send(self, msg: dict) -> None:
         if self.proc is None or self.proc.poll() is not None:
+            _evict(self)
             raise McpError(f"MCP server「{self.name}」未在运行")
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(json.dumps(msg) + "\n")
+            self.proc.stdin.flush()
+        except OSError as err:
+            _evict(self)
+            raise McpError(f"MCP server「{self.name}」died: {err}") from err
 
     def _reader(self) -> None:
         try:
@@ -111,10 +145,13 @@ class _Client:
             slot = {"cond": cond, "result": None, "done": False}
             self._pending[rid] = slot
         self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        deadline = time.monotonic() + timeout
         with cond:
             while not slot["done"]:
-                if not cond.wait(timeout):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
+                cond.wait(min(remaining, 0.5))
         with self._lock:
             self._pending.pop(rid, None)
         if not slot["done"]:
@@ -186,7 +223,7 @@ def _get_entry(key: str, name: str, config: dict) -> dict | None:
         entry = _clients.get(key)
     if entry is not None:
         return entry
-    client = _Client(name, config["command"], config.get("args") or [], config.get("env") or {})
+    client = _Client(name, config["command"], config.get("args") or [], config.get("env") or {}, key)
     try:
         client.handshake()
         tools = client.list_tools()
@@ -222,6 +259,7 @@ def _bridge(server_name: str, client: _Client, mcp_tool: dict) -> dict:
 
 def build_mcp_tools(base_dir: str) -> list[dict]:
     """Bridge every enabled MCP server's tools. Never raises: a bad server is skipped."""
+    _invalidate_if_changed(base_dir)
     servers = load_servers(base_dir)
     tools: list[dict] = []
     seen: set[str] = set()

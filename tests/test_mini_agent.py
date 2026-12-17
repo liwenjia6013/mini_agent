@@ -584,6 +584,7 @@ class ToolsTest(unittest.TestCase):
         uses, so the OEM page has to be queried or a Chinese `dir` comes back as `Ŀ¼`.
         """
         from mini_agent import tools
+        from mini_agent import encoding
 
         real_name = tools.os.name
         fake_kernel = type("K", (), {"GetOEMCP": staticmethod(lambda: 936)})()
@@ -592,15 +593,15 @@ class ToolsTest(unittest.TestCase):
         sys.modules["ctypes"] = fake_ctypes  # `import ctypes` inside the function picks this up
         try:
             tools.os.name = "nt"
-            self.assertEqual(tools._oem_codepage(), "cp936")
+            self.assertEqual(encoding.oem_codepage(), "cp936")
             # cmd.exe spoke, so its OEM page wins — and it has to, because GBK "目录" is also
             # valid UTF-8 and decodes to "Ŀ¼" without raising
-            self.assertEqual(tools._decode_output("目录".encode("gbk"), prefer_oem=True), "目录")
+            self.assertEqual(encoding.decode_output("目录".encode("gbk"), prefer_oem=True), "目录")
             self.assertTrue(tools._is_cmd([r"C:\Windows\system32\cmd.exe", "/d", "/c", "dir"]))
             self.assertFalse(tools._is_cmd([r"C:\Program Files\Git\bin\bash.exe", "-c", "ls"]))
 
             tools.os.name = "posix"
-            self.assertIsNone(tools._oem_codepage(), "no OEM page off Windows")
+            self.assertIsNone(encoding.oem_codepage(), "no OEM page off Windows")
         finally:
             tools.os.name = real_name
             if real_ctypes is None:

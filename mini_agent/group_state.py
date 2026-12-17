@@ -135,7 +135,8 @@ def _apply_goal(state: dict, action: str, args: dict) -> tuple[dict, str, bool]:
         return new, json.dumps(goal["stages"][idx]["tasks"], ensure_ascii=False), False
 
     if action == "complete":
-        if not goal["stages"] or not all(s.get("evidence") for s in goal["stages"]):
+        # no stages = no gate (a stage-less goal completes directly)
+        if goal["stages"] and not all(s.get("evidence") for s in goal["stages"]):
             return new, "所有 stage 通过后才能 complete", True
         goal["status"] = "completed"
         goal["summary"] = str(args.get("summary") or "").strip()

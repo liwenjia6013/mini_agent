@@ -725,6 +725,8 @@ async function stop() {
 let pollTimer = null;
 let approvalEl = null;
 let askEl = null;
+let approvalInFlight = false;
+let askInFlight = false;
 
 function startApprovalPolling() {
   stopApprovalPolling();
@@ -745,12 +747,15 @@ function stopApprovalPolling() {
 }
 
 async function checkApproval() {
-  if (!state.busy || !state.id || approvalEl) return;
+  if (!state.busy || !state.id || approvalEl || approvalInFlight) return;
+  approvalInFlight = true;
   try {
     const data = await api(`/api/approval?session=${encodeURIComponent(state.id)}`);
     if (data.approval && data.approval.rid !== state.approvalRid) showApproval(data.approval);
   } catch {
     /* transient: next tick */
+  } finally {
+    approvalInFlight = false;
   }
 }
 
@@ -778,12 +783,15 @@ function showApproval(request) {
 }
 
 async function checkAsk() {
-  if (!state.busy || !state.id || askEl) return;
+  if (!state.busy || !state.id || askEl || askInFlight) return;
+  askInFlight = true;
   try {
     const data = await api(`/api/ask?session=${encodeURIComponent(state.id)}`);
     if (data.ask && data.ask.rid !== state.askRid) showAsk(data.ask);
   } catch {
     /* transient: next tick */
+  } finally {
+    askInFlight = false;
   }
 }
 
@@ -791,6 +799,8 @@ function showAsk(request) {
   state.askRid = request.rid;
   const el = document.createElement("div");
   el.className = "ask-card";
+  el.setAttribute("role", "region");
+  el.setAttribute("aria-label", "agent 提问");
   el.innerHTML =
     '<div class="ask-question"></div>' +
     '<div class="ask-options"></div>' +
@@ -826,9 +836,9 @@ async function answerAsk(el, rid, answer) {
   try {
     await api("/api/ask/answer", { session: state.id, rid, answer });
   } catch (err) {
-    el.remove();
-    if (askEl === el) askEl = null;
-    note(String(err.message || err));
+    for (const b of el.querySelectorAll("button")) b.disabled = false;
+    el.querySelector(".ask-input").disabled = false;
+    note(`回答失败：${err.message || err}`);
     return;
   }
   el.remove();
@@ -1126,12 +1136,14 @@ function fmtBytes(n) {
   return `${(n / 1048576).toFixed(1)} MB`;
 }
 
-function setSkillNote(text, kind) {
-  const el = $("skillNote");
+function setListNote(id, prefix, text, kind) {
+  const el = $(id);
   el.textContent = text || "";
-  el.className = `skill-note${kind ? ` ${kind}` : ""}`;
+  el.className = `${prefix}${kind ? ` ${kind}` : ""}`;
   el.hidden = !text;
 }
+
+function setSkillNote(text, kind) { setListNote("skillNote", "skill-note", text, kind); }
 
 function setSkillBusy(busy) {
   $("skillDrop").classList.toggle("busy", busy);
@@ -1152,6 +1164,10 @@ async function apiSkills(path, body) {
     throw err;
   }
   return data;
+}
+
+function listDelBtn(cls, ariaLabel) {
+  return `<button class="${cls}-del" title="删除" aria-label="${ariaLabel}">×</button>`;
 }
 
 function renderSkills(skills) {
@@ -1318,24 +1334,16 @@ function wireSkills() {
 
 /* ------------------------------------------------------------- schedules */
 
-let schedulesList = [];
-
 function fmtNextRun(ts) {
-  if (ts == null || ts === "") return "—";
-  if (typeof ts === "string") return ts;
+  if (!ts) return "—";
+  if (typeof ts === "string") return esc(ts);
   const d = new Date(ts * 1000);
   return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleString();
 }
 
-function setSchedNote(text, kind) {
-  const el = $("schedNote");
-  el.textContent = text || "";
-  el.className = `sched-note${kind ? ` ${kind}` : ""}`;
-  el.hidden = !text;
-}
+function setSchedNote(text, kind) { setListNote("schedNote", "sched-note", text, kind); }
 
 function renderSchedules(schedules) {
-  schedulesList = schedules;
   const box = $("schedList");
   box.textContent = "";
   if (!schedules.length) {
@@ -1354,7 +1362,7 @@ function renderSchedules(schedules) {
       `<div class="sched-meta">${s.enabled ? "启用" : "已暂停"} · 下次 ${fmtNextRun(s.next_run)}</div>` +
       '</div>' +
       '<button class="btn sched-toggle" type="button"></button>' +
-      '<button class="sched-del" title="删除" aria-label="删除这个定时任务">×</button>';
+      listDelBtn("sched", "删除这个定时任务");
     item.querySelector(".sched-toggle").textContent = s.enabled ? "暂停" : "恢复";
     item.querySelector(".sched-toggle").onclick = () => toggleSchedule(s.id, !s.enabled);
     item.querySelector(".sched-del").onclick = () => deleteSchedule(s.id);
@@ -1401,12 +1409,7 @@ async function deleteSchedule(id) {
 
 /* ------------------------------------------------------------- secrets */
 
-function setSecretNote(text, kind) {
-  const el = $("secretNote");
-  el.textContent = text || "";
-  el.className = `secret-note${kind ? ` ${kind}` : ""}`;
-  el.hidden = !text;
-}
+function setSecretNote(text, kind) { setListNote("secretNote", "secret-note", text, kind); }
 
 function renderSecrets(secrets) {
   const box = $("secretList");
@@ -1426,7 +1429,7 @@ function renderSecrets(secrets) {
       `<div class="secret-name">${esc(s.name)}${s.hasValue ? ' <span class="secret-saved">已保存</span>' : ""}</div>` +
       `<div class="secret-desc">${esc(s.description || "")}</div>` +
       '</div>' +
-      '<button class="secret-del" title="删除" aria-label="删除这个 secret">×</button>';
+      listDelBtn("secret", "删除这个 secret");
     item.querySelector(".secret-del").onclick = () => deleteSecret(s.name);
     box.appendChild(item);
   }
@@ -1638,6 +1641,7 @@ const groupView = new GroupView(chat);
 function workStartNote(ev) {
   const el = document.createElement("div");
   el.className = "work-card";
+  el.setAttribute("role", "status");
   el.innerHTML =
     '<span class="work-tag">工单</span>' +
     `<span class="work-id">#${esc(ev.id || "")}</span>` +
@@ -1653,6 +1657,7 @@ function workEndNote(ev) {
   const result = String(ev.result || "").trim();
   const el = document.createElement("div");
   el.className = "work-end" + (cancelled ? " cancelled" : "");
+  el.setAttribute("role", "status");
   el.innerHTML =
     `<span class="work-id">#${esc(ev.id || "")}</span>` +
     `<span class="work-status">${cancelled ? "已取消" : "完成"}</span>` +
@@ -1666,6 +1671,7 @@ function workEndNote(ev) {
 function botNoteLine(ev) {
   const el = document.createElement("div");
   el.className = "work-note";
+  el.setAttribute("role", "status");
   el.innerHTML =
     `<span class="work-path">${esc(ev.from_name || ev.from || "")} → ${esc(ev.to_name || ev.to || "")}</span>` +
     `<span class="work-note-text">${esc(ev.text || "")}</span>`;
@@ -1677,6 +1683,7 @@ function botNoteLine(ev) {
 function workQuestionNote(ev) {
   const el = document.createElement("div");
   el.className = "work-qa question";
+  el.setAttribute("role", "status");
   el.innerHTML =
     `<span class="work-id">#${esc(ev.id || "")}</span>` +
     '<span class="work-qa-label">问</span>' +
@@ -1690,6 +1697,7 @@ function workQuestionNote(ev) {
 function workAnswerNote(ev) {
   const el = document.createElement("div");
   el.className = "work-qa answer";
+  el.setAttribute("role", "status");
   el.innerHTML =
     `<span class="work-id">#${esc(ev.id || "")}</span>` +
     '<span class="work-qa-label">答</span>' +
@@ -2030,7 +2038,7 @@ function renderBots(bots) {
       `<div class="bot-desc">${esc(b.role || "")}</div>` +
       "</div>" +
       '<button class="bot-edit" title="编辑">✎</button>' +
-      '<button class="bot-del" title="删除" aria-label="删除这个 bot">×</button>';
+      listDelBtn("bot", "删除这个 bot");
     item.querySelector(".bot-edit").onclick = () => openBotEditor(b);
     item.querySelector(".bot-del").onclick = () => deleteBot(b);
     box.appendChild(item);
@@ -2129,12 +2137,7 @@ function renderBotColors(selected) {
   }
 }
 
-function setBotNote(text, kind) {
-  const el = $("botNote");
-  el.textContent = text || "";
-  el.className = `bot-note${kind ? ` ${kind}` : ""}`;
-  el.hidden = !text;
-}
+function setBotNote(text, kind) { setListNote("botNote", "bot-note", text, kind); }
 
 async function saveBot() {
   const name = $("botName").value.trim();
