@@ -21,11 +21,12 @@ from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
 from . import group_state as group_state_mod
 from . import skills as skills_mod
+from . import work_tools as work_tools_mod
 
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
 GROUP_ID_RE = re.compile(r"^g_[0-9a-f]{8}$")
 MAX_MEMBERS = 4
-MAX_CHAIN_TURNS = 8  # max bot rounds per user message; guards against A<->B @ loops
+MAX_CHAIN_TURNS = 12  # max bot rounds per user message; guards A<->B @ loops and work chains
 BOT_COLORS = ("blue", "violet", "green", "orange", "cyan", "magenta", "red", "yellow")
 APPROVAL_TIMEOUT = 600
 
@@ -299,11 +300,23 @@ class GroupSession:
         self.goal = None
         self.tasks: list = []
         self.todos: list = []
+        # work tickets: restored from work_start / work_end events
+        self.works: dict = {}
         for ev in self.events:
             if ev.get("type") == "group_state":
                 self.goal = ev.get("goal")
                 self.tasks = ev.get("tasks") or []
                 self.todos = ev.get("todos") or []
+            elif ev.get("type") == "work_start":
+                self.works[ev["id"]] = {
+                    "id": ev["id"], "from": ev["from"], "from_name": ev.get("from_name", ""),
+                    "to": ev["to"], "to_name": ev.get("to_name", ""), "goal": ev.get("goal", ""),
+                    "status": "open", "result": "",
+                }
+            elif ev.get("type") == "work_end":
+                if ev["id"] in self.works:
+                    self.works[ev["id"]]["status"] = ev.get("status", "done")
+                    self.works[ev["id"]]["result"] = ev.get("result", "")
 
     # ------------------------------------------------------- collaboration state
     def _state_snapshot(self) -> dict:
@@ -314,6 +327,70 @@ class GroupSession:
         self.tasks = new_state["tasks"]
         self.todos = new_state["todos"]
         self.record({"type": "group_state", **new_state})
+
+    # ------------------------------------------------------------ work tickets
+    def _resolve_member(self, ref, member_names: dict):
+        ref = str(ref or "").strip()
+        if not ref:
+            return None
+        if ref in member_names:
+            return ref, member_names[ref]
+        for mid, name in member_names.items():
+            if name == ref:
+                return mid, name
+        return None
+
+    def _next_work_id(self) -> str:
+        max_n = 0
+        for wid in self.works:
+            if wid.startswith("W") and wid[1:].isdigit():
+                max_n = max(max_n, int(wid[1:]))
+        return f"W{max_n + 1}"
+
+    def _create_work(self, from_id: str, from_name: str, to_id: str, to_name: str, goal: str) -> dict:
+        wid = self._next_work_id()
+        work = {"id": wid, "from": from_id, "from_name": from_name, "to": to_id, "to_name": to_name,
+                "goal": goal, "status": "open", "result": ""}
+        self.works[wid] = work
+        self.record({"type": "work_start", "id": wid, "from": from_id, "from_name": from_name,
+                     "to": to_id, "to_name": to_name, "goal": goal})
+        return work
+
+    def _finish_work(self, work_id: str, status: str, result: str, by_id: str, by_name: str) -> None:
+        w = self.works.get(work_id)
+        if w is None:
+            return
+        w["status"] = status
+        w["result"] = result
+        self.record({"type": "work_end", "id": work_id, "status": status, "result": result,
+                     "by": by_id, "by_name": by_name})
+
+    def _note_bot(self, from_id: str, from_name: str, to_id: str, to_name: str, text: str) -> None:
+        self.record({"type": "bot_note", "from": from_id, "from_name": from_name,
+                     "to": to_id, "to_name": to_name, "text": text})
+
+    def _build_work_tools(self, bot: dict, member_names: dict, outbox: list) -> list[dict]:
+        def resolve(ref):
+            return self._resolve_member(ref, member_names)
+
+        def create_work(from_id, from_name, to_id, to_name, goal):
+            return self._create_work(from_id, from_name, to_id, to_name, goal)
+
+        def cancel_work(work_id, from_id):
+            w = self.works.get(work_id)
+            if w is None:
+                return False, f"找不到工单：{work_id}"
+            if w["from"] != from_id:
+                return False, f"只有发起者能取消工单 {work_id}"
+            if w["status"] != "open":
+                return False, f"工单 {work_id} 已结束"
+            self._finish_work(work_id, "cancelled", "", from_id, bot["name"])
+            return True, f"已取消工单 {work_id}"
+
+        def note(from_id, from_name, to_id, to_name, text):
+            self._note_bot(from_id, from_name, to_id, to_name, text)
+
+        return work_tools_mod.build_work_tools(bot, resolve, create_work, cancel_work, note, outbox)
 
     # ------------------------------------------------------------------ state
     def info(self) -> dict:
@@ -328,6 +405,7 @@ class GroupSession:
             "goal": self.goal,
             "tasks": self.tasks,
             "todos": self.todos,
+            "works": [dict(w) for w in self.works.values()],
         }
 
     def is_running(self) -> bool:
@@ -368,10 +446,9 @@ class GroupSession:
 
         def work() -> None:
             try:
-                # (bot_id, run_prompt, is_initial): initial mentions run on the frozen history
-                # and the user's own words; relayed bots run on a live snapshot so they see the
-                # current round's user message and every speaker before them.
-                queue = [(m, prompt, True) for m in mentions]
+                # queue items are dicts: {bot_id, prompt, is_initial, work_id?}.
+                # initial mentions run on the frozen history; relays / work items on a live snapshot.
+                queue = [{"bot_id": m, "prompt": prompt, "is_initial": True} for m in mentions]
                 queued = set(mentions)
                 ran = 0
                 while queue and not self._abort.is_set():
@@ -379,18 +456,49 @@ class GroupSession:
                         self.record({"type": "group_notice",
                                      "text": f"已停止：成员互相 @ 达到连续 {MAX_CHAIN_TURNS} 回合上限"})
                         break
-                    bot_id, bot_prompt, is_initial = queue.pop(0)
+                    item = queue.pop(0)
+                    bot_id = item["bot_id"]
                     queued.discard(bot_id)
                     bot = bots_by_id.get(bot_id)
                     if bot is None:
                         continue
+                    # a cancelled work's execution slot is skipped
+                    work_id = item.get("work_id")
+                    if work_id and self.works.get(work_id, {}).get("status") == "cancelled":
+                        continue
                     ran += 1
-                    events = history if is_initial else list(self.events)
-                    reply = self._run_bot(bot, member_names, events, bot_prompt, run_context)
+                    events = history if item["is_initial"] else list(self.events)
+                    outbox: list = []
+                    reply = self._run_bot(bot, member_names, events, item["prompt"], run_context, outbox)
+
+                    # delegate_work: enqueue each new work's target after this run
+                    for w in outbox:
+                        tid = w["to_id"]
+                        if tid not in queued:
+                            queued.add(tid)
+                            queue.append({"bot_id": tid,
+                                          "prompt": f"【工单 {w['id']}】来自 {w['from_name']}：{w['goal']}\n"
+                                                    f"完成后把结果作为你的最终回复",
+                                          "is_initial": False, "work_id": w["id"]})
+
+                    # if this run was executing a work, close it and report back to the originator
+                    if work_id and self.works.get(work_id, {}).get("status") == "open":
+                        w = self.works[work_id]
+                        self._finish_work(work_id, "done", reply, bot_id, bot["name"])
+                        # each work's report is a distinct message, so it must always enqueue
+                        # (do NOT dedupe on bot id: two works for the same originator are two reports)
+                        if w["from"] in bots_by_id:
+                            queue.append({"bot_id": w["from"],
+                                          "prompt": f"【工单 {work_id} 的回报】{bot['name']}：{reply}",
+                                          "is_initial": False})
+
+                    # @ relay (unchanged)
                     for target in mention_targets(reply, member_names):
                         if target != bot_id and target not in queued:
                             queued.add(target)
-                            queue.append((target, f"（{bot['name']} 在回复里 @ 了你）请接着回答。", False))
+                            queue.append({"bot_id": target,
+                                          "prompt": f"（{bot['name']} 在回复里 @ 了你）请接着回答。",
+                                          "is_initial": False})
             finally:
                 self._current_agent = None
                 self._running.clear()
@@ -405,7 +513,7 @@ class GroupSession:
         return True
 
     def _run_bot(self, bot: dict, member_names: dict, history: list[dict],
-                 prompt: str, run_context: dict) -> str:
+                 prompt: str, run_context: dict, outbox: list | None = None) -> str:
         """Run one member and return its final reply text (all text_delta joined)."""
         bot_skills = [str(s) for s in (bot.get("skills") or [])]
         skills_dir = os.path.join(self.base_dir, "skills")
@@ -414,8 +522,9 @@ class GroupSession:
         tools = [t for t in run_context["tools"] if t.get("name") != "skill"]
         if bot_skills:
             tools.append(skills_mod.create_skill_tool(skills_dir, allowed=bot_skills))
-        # Group collaboration tools are for group members only (never the main agent).
+        # Group collaboration + work tools are for group members only (never the main agent).
         tools += group_state_mod.build_group_state_tools(self._state_snapshot, self._set_state)
+        tools += self._build_work_tools(bot, member_names, outbox if outbox is not None else [])
 
         agent = Agent(
             model=run_context["model"],
