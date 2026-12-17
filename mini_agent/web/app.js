@@ -1444,6 +1444,32 @@ function botNoteLine(ev) {
   scrollMaybe();
 }
 
+function workQuestionNote(ev) {
+  const el = document.createElement("div");
+  el.className = "work-qa question";
+  el.innerHTML =
+    `<span class="work-id">#${esc(ev.id || "")}</span>` +
+    '<span class="work-qa-label">问</span>' +
+    `<span class="work-qa-from">${esc(ev.from_name || ev.from || "")}</span>` +
+    `<span class="work-qa-text">${esc(ev.question || "")}</span>`;
+  el.title = ev.question || "";
+  chat.appendChild(el);
+  scrollMaybe();
+}
+
+function workAnswerNote(ev) {
+  const el = document.createElement("div");
+  el.className = "work-qa answer";
+  el.innerHTML =
+    `<span class="work-id">#${esc(ev.id || "")}</span>` +
+    '<span class="work-qa-label">答</span>' +
+    `<span class="work-qa-from">${esc(ev.from_name || ev.from || "")}</span>` +
+    `<span class="work-qa-text">${esc(ev.answer || "")}</span>`;
+  el.title = ev.answer || "";
+  chat.appendChild(el);
+  scrollMaybe();
+}
+
 function handleGroupEvent(ev) {
   switch (ev.type) {
     case "user": groupView.user(ev); break;
@@ -1466,6 +1492,8 @@ function handleGroupEvent(ev) {
     case "work_start": workStartNote(ev); break;
     case "work_end": workEndNote(ev); break;
     case "bot_note": botNoteLine(ev); break;
+    case "work_question": workQuestionNote(ev); break;
+    case "work_answer": workAnswerNote(ev); break;
     case "agent_end":
       groupView.current()?.endThinking();
       if (ev.reason === "aborted") note("[aborted]");
@@ -1846,6 +1874,9 @@ function openBotEditor(bot) {
   editingBotSkills = bot ? (bot.skills || []) : [];
   $("botName").value = bot ? bot.name : "";
   $("botRole").value = bot ? (bot.role || "") : "";
+  $("botModel").value = bot ? (bot.model || "") : "";
+  $("botEffort").value = bot ? (bot.effort || "") : "";
+  $("botWorkDir").value = bot ? (bot.work_dir || "") : "";
   $("botPrompt").value = bot ? (bot.system_prompt || "") : "";
   renderBotColors(editingBotColor);
   renderBotSkills();
@@ -1883,6 +1914,9 @@ async function saveBot() {
     role: $("botRole").value.trim(),
     system_prompt: $("botPrompt").value,
     color: editingBotColor,
+    model: $("botModel").value.trim(),
+    effort: $("botEffort").value,
+    work_dir: $("botWorkDir").value.trim(),
     skills: [...$("botSkills").querySelectorAll("input:checked")].map((i) => i.value),
   };
   if (editingBotId) body.id = editingBotId;

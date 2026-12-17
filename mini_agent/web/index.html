@@ -239,6 +239,23 @@
           <span>角色</span>
           <input id="botRole" type="text" spellcheck="false" placeholder="设计师">
         </label>
+        <label class="field">
+          <span>Model <em>留空用全局默认 model</em></span>
+          <input id="botModel" type="text" spellcheck="false" placeholder="留空用全局默认">
+        </label>
+        <label class="field">
+          <span>Thinking <em>reasoning effort</em></span>
+          <select id="botEffort">
+            <option value="">默认（不设）</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>工作目录 <em>留空用群的工作目录</em></span>
+          <input id="botWorkDir" type="text" spellcheck="false" placeholder="留空用群的工作目录">
+        </label>
         <div class="field">
           <span>人设 <em>system prompt，留空用默认</em></span>
           <textarea id="botPrompt" rows="5" spellcheck="false" placeholder="你是…"></textarea>

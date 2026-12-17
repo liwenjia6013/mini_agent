@@ -131,6 +131,8 @@ def stream_chat(
         body["temperature"] = config["temperature"]
     if isinstance(config.get("max_tokens"), int):
         body["max_tokens"] = config["max_tokens"]
+    if config.get("reasoning_effort"):
+        body["reasoning_effort"] = config["reasoning_effort"]
 
     req = urllib.request.Request(
         normalize_base_url(config.get("base_url", "")),

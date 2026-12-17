@@ -334,7 +334,7 @@ def _valid_sid(sid: str) -> bool:
     """A session id becomes a filename, so it must be a plain name and nothing else.
 
     Unchecked, `?session=../../x` loads and `/api/session/delete` removes transcripts outside
-    the sessions directory — on Windows `\` and `:` (drive/stream) matter too.
+    the sessions directory — on Windows `\\` and `:` (drive/stream) matter too.
     """
     return bool(sid) and sid not in (".", "..") and not any(c in sid for c in ("/", "\\", "\x00", ":"))
 

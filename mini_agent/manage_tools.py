@@ -27,6 +27,9 @@ def _bot_summary(bot: dict) -> dict:
         "role": bot.get("role"),
         "color": bot.get("color"),
         "skills": bot.get("skills") or [],
+        "model": bot.get("model") or "",
+        "effort": bot.get("effort") or "",
+        "work_dir": bot.get("work_dir") or "",
     }
 
 
@@ -62,11 +65,22 @@ def _create_bot(args: dict, ctx, base_dir: str, group_synced) -> dict:
             if s.strip() not in cleaned:
                 cleaned.append(s.strip())
         skills = cleaned
+    effort = str(args.get("effort") or "").strip()
+    if effort not in ("", "low", "medium", "high"):
+        return {"content": f"创建 bot 失败：非法 effort「{effort}」（low/medium/high）", "isError": True}
+    work_dir = str(args.get("work_dir") or "").strip()
+    if work_dir:
+        work_dir = os.path.abspath(os.path.expanduser(work_dir))
+        if not os.path.isdir(work_dir):
+            return {"content": f"创建 bot 失败：work_dir 不是目录：{work_dir}", "isError": True}
     body = {
         "name": args.get("name"),
         "role": args.get("role") or "",
         "system_prompt": args.get("system_prompt") or "",
         "color": args.get("color") if args.get("color") else None,
+        "model": str(args.get("model") or "").strip(),
+        "effort": effort,
+        "work_dir": work_dir,
     }
     if skills is not None:
         body["skills"] = skills
@@ -154,8 +168,8 @@ def build_manage_tools(base_dir: str, group_synced=None) -> list[dict]:
             "name": "create_bot",
             "description": (
                 "Create a new bot (chat member). name is required: 1-24 characters, no whitespace, "
-                "unique. role / system_prompt / color / skills are optional. Call this when the user "
-                "asks to add a bot."
+                "unique. role / system_prompt / color / skills / model / effort / work_dir are optional. "
+                "Call this when the user asks to add a bot."
             ),
             "parameters": {
                 "type": "object",
@@ -165,6 +179,9 @@ def build_manage_tools(base_dir: str, group_synced=None) -> list[dict]:
                     "system_prompt": {"type": "string", "description": "persona / system prompt (optional)"},
                     "color": {"type": "string", "description": "palette color (optional)"},
                     "skills": {"type": "array", "items": {"type": "string"}, "description": "skill names this bot may use (optional; must be already installed)"},
+                    "model": {"type": "string", "description": "model id this bot uses (optional; empty = global default)"},
+                    "effort": {"type": "string", "description": "reasoning effort: low / medium / high (optional; empty = default)"},
+                    "work_dir": {"type": "string", "description": "working directory for this bot (optional; empty = group cwd)"},
                 },
                 "required": ["name"],
             },
