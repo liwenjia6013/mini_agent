@@ -9,6 +9,8 @@ import signal
 import subprocess
 import time
 
+from . import jobs as jobs_mod
+
 __all__ = [
     "TOOL_NAMES",
     "build_tools",
@@ -346,8 +348,16 @@ def _bash(args: dict, ctx) -> dict:
 
     cwd = args.get("cwd")
     cwd = _resolve(ctx.cwd, str(cwd)) if cwd else ctx.cwd
-    timeout = max(1, int(args.get("timeout") or 120))
     argv = _shell_command(command)
+
+    if args.get("background"):
+        job = jobs_mod.start(command, cwd, argv, _kill_tree)
+        return {
+            "content": f"started background job {job['id']}: {command}",
+            "details": {"jobId": job["id"], "background": True},
+        }
+
+    timeout = max(1, int(args.get("timeout") or 120))
 
     # start_new_session puts the child in its own process group, which is what makes a
     # group-wide kill possible below. On Windows it is a no-op; taskkill handles that side.
@@ -423,6 +433,7 @@ def create_bash_tool() -> dict:
                 "command": {"type": "string", "description": "Shell command to run"},
                 "cwd": {"type": "string", "description": "Working directory, defaults to the workspace root"},
                 "timeout": {"type": "number", "description": "Seconds before the command is killed"},
+                "background": {"type": "boolean", "description": "Run in the background and return a job id immediately; inspect with job_list / job_output / job_kill"},
             },
             "required": ["command"],
         },

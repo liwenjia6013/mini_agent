@@ -20,9 +20,11 @@ import uuid
 from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
 from . import group_state as group_state_mod
+from . import jobs as jobs_mod
 from . import memory as memory_mod
 from . import skills as skills_mod
 from . import work_tools as work_tools_mod
+from . import webtools as webtools_mod
 
 BOT_ID_RE = re.compile(r"^b_[0-9a-f]{8}$")
 GROUP_ID_RE = re.compile(r"^g_[0-9a-f]{8}$")
@@ -605,6 +607,8 @@ class GroupSession:
         tools += group_state_mod.build_group_state_tools(self._state_snapshot, self._set_state)
         tools += self._build_work_tools(bot, member_names, outbox if outbox is not None else [], work_id)
         tools += memory_mod.build_memory_tools(memory, bot["id"], self.id, {"own", "group", "team"})
+        tools += jobs_mod.build_job_tools()
+        tools += webtools_mod.build_web_tools()
 
         # per-bot overrides: copy the shared model dict (never mutate it), then apply model /
         # reasoning_effort / work_dir when the bot sets them.
