@@ -188,7 +188,7 @@ class TurnNode {
       label.innerHTML =
         `<span class="speaker-dot" style="background:${speaker.color}"></span>` +
         `<span class="speaker-name" style="color:${speaker.color}">${esc(speaker.name)}</span>` +
-        '<span class="speaker-live"><span class="spin"></span> 正在回答…</span>';
+        (speaker.live ? '<span class="speaker-live"><span class="spin"></span> 正在回答…</span>' : "");
       this.el.appendChild(label);
       this.live = label.querySelector(".speaker-live");
     } else if (showRole) {
@@ -1610,8 +1610,8 @@ async function createGroup() {
 
 /* ---- group chat view ---- */
 class GroupView {
-  constructor(list) { this.list = list; this.turn = null; }
-  reset() { this.turn = null; }
+  constructor(list) { this.list = list; this.turn = null; this.speaker = null; }
+  reset() { this.turn = null; this.speaker = null; }
   user(ev) {
     this.reset();
     const el = document.createElement("div");
@@ -1626,12 +1626,24 @@ class GroupView {
   speakerStart(ev) {
     const b = botById(ev.actor);
     const name = ev.name || b.name;
-    this.turn = new TurnNode(this.list, false, { name, color: botColor(b.color) });
+    this.speaker = { name, color: botColor(b.color), live: true };
+    this.turn = null;
   }
-  current() { return this.turn; }
+  turnStart() {
+    const sp = this.speaker;
+    this.turn = sp
+      ? new TurnNode(this.list, false, { name: sp.name, color: sp.color, live: sp.live })
+      : new TurnNode(this.list, false);
+    if (sp) sp.live = false;
+  }
+  current() {
+    if (!this.turn) this.turnStart();
+    return this.turn;
+  }
   speakerEnd() {
     if (this.turn) this.turn.endSpeaking();
     this.turn = null;
+    this.speaker = null;
   }
 }
 
@@ -1712,6 +1724,7 @@ function handleGroupEvent(ev) {
   switch (ev.type) {
     case "user": groupView.user(ev); break;
     case "speaker_start": groupView.speakerStart(ev); break;
+    case "turn_start": groupView.turnStart(); break;
     case "speaker_end": groupView.speakerEnd(); break;
     case "thinking_delta": groupView.current()?.thinking(ev.text); break;
     case "text_delta": groupView.current()?.text(ev.text); break;

@@ -299,6 +299,24 @@ class FrontendStaticTest(unittest.TestCase):
         for label in ("待办", "进行中", "已通过"):
             self.assertIn(label, src)
 
+    def test_group_turn_rendering(self):
+        src = open(APP_JS, encoding="utf-8").read()
+        # handleGroupEvent 有 turn_start case → 每个 turn 新建 TurnNode（分段渲染）
+        self.assertIn('case "turn_start": groupView.turnStart(); break;', src)
+        # GroupView.speakerStart 只记 speaker（不再 new TurnNode）
+        self.assertIn("this.speaker = { name, color: botColor(b.color), live: true };", src)
+        # turnStart() 用当前 speaker 建 TurnNode，且只让该 speaker 首段带 live
+        self.assertIn(
+            "new TurnNode(this.list, false, { name: sp.name, color: sp.color, live: sp.live })", src)
+        self.assertIn("if (sp) sp.live = false;", src)
+        # current() 懒建 turn → thinking/text/tools/context_usage 都落在最新 turn
+        self.assertIn("if (!this.turn) this.turnStart();", src)
+        self.assertIn("groupView.current()?.setUsage(", src)
+        # TurnNode 的 speaker live「正在回答…」条件渲染
+        self.assertIn("speaker.live ? '<span class=\"speaker-live\">", src)
+        # speakerEnd / reset 清 speaker
+        self.assertIn("reset() { this.turn = null; this.speaker = null; }", src)
+
     def test_css_collab_styles(self):
         src = open(APP_CSS, encoding="utf-8").read()
         self.assertIn(".collab", src)
