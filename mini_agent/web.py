@@ -40,6 +40,7 @@ from .config import model_config as _model_config, model_from as _model_from
 from .approval import Approval as _Approval
 from . import groups as groups_mod
 from . import manage_tools as manage_tools_mod
+from . import memory as memory_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -273,8 +274,16 @@ def _skills_state_path() -> str:
     return os.path.join(os.path.dirname(SETTINGS_PATH), "skills-state.json")
 
 
+def _memory() -> memory_mod.Memory:
+    return memory_mod.Memory(_groups_base())
+
+
 def _effective_prompt(base: str) -> str:
-    return skills_mod.effective_system_prompt(base, _skills_dir(), _skills_state_path())
+    prompt = skills_mod.effective_system_prompt(base, _skills_dir(), _skills_state_path())
+    block = _memory().block([("own", "main"), ("team", "")])
+    if block:
+        prompt = prompt.rstrip() + "\n\n" + block
+    return prompt
 
 
 def _effective_tools(base: list[dict]) -> list[dict]:
@@ -291,9 +300,13 @@ def _manage_tools() -> list[dict]:
     return manage_tools_mod.build_manage_tools(_groups_base(), _register_group)
 
 
+def _memory_tools() -> list[dict]:
+    return memory_mod.build_memory_tools(_memory(), "main", None, {"own", "team"})
+
+
 def _session_tools(base_tools: list[dict]) -> list[dict]:
-    """The main (single-chat) agent's tool surface: base + skill tool + manage tools."""
-    return _effective_tools(base_tools) + _manage_tools()
+    """The main (single-chat) agent's tool surface: base + skill tool + manage + memory."""
+    return _effective_tools(base_tools) + _manage_tools() + _memory_tools()
 
 
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
@@ -418,6 +431,12 @@ class Session:
         if not self._run_slot.acquire(blocking=False):
             return False
         self._running.set()
+        # Refresh the system prompt so `always` memory added last turn is visible this turn.
+        try:
+            if self.agent.messages:
+                self.agent.messages[0]["content"] = _effective_prompt(_settings()["system_prompt"])
+        except Exception:  # noqa: BLE001 - a settings/skills/memory read must never block a turn
+            pass
         # recorded here, not in the worker: the page subscribes after the POST returns and
         # must find the prompt already in the log
         self.record({"type": "user", "text": prompt})
@@ -1000,6 +1019,18 @@ class Handler(BaseHTTPRequestHandler):
                 if s not in cleaned:
                     cleaned.append(s)
             body = {**body, "skills": cleaned}
+        if "effort" in body:
+            effort = str(body["effort"] or "").strip()
+            if effort not in ("", "low", "medium", "high"):
+                return self._json({"error": f"非法 effort：{effort}（low/medium/high）", "code": "bad_effort"}, 400)
+            body = {**body, "effort": effort}
+        if "work_dir" in body:
+            wd = str(body["work_dir"] or "").strip()
+            if wd:
+                wd = os.path.abspath(os.path.expanduser(wd))
+                if not os.path.isdir(wd):
+                    return self._json({"error": f"work_dir 不是目录：{wd}", "code": "bad_work_dir"}, 400)
+            body = {**body, "work_dir": wd}
         try:
             bot, bots = groups_mod.upsert_bot(_groups_base(), body)
         except groups_mod.GroupError as err:

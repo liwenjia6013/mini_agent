@@ -21,6 +21,10 @@ sys.path.insert(0, TESTS)
 
 from mini_agent import build_tools, web, web_server  # noqa: E402
 from mini_agent.manage_tools import MANAGE_TOOL_NAMES  # noqa: E402
+from mini_agent.memory import MEMORY_TOOL_NAMES  # noqa: E402
+
+# tools the main agent always carries, regardless of the 7-tool settings switches
+_ALWAYS_TOOLS = set(MANAGE_TOOL_NAMES) | set(MEMORY_TOOL_NAMES)
 
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 
@@ -625,8 +629,8 @@ class WebTest(unittest.TestCase):
         _post(self.port, "/api/settings", {"tools": ["read", "bash"]})
         self.assertEqual(_post(self.port, "/api/settings", {"tools": ["read"]})[1]["settings"]["tools"], ["read"])
 
-        # the live session's agent lost write/edit (manage tools are always present)
-        base = [t["name"] for t in self.explicit.agent.tools if t["name"] not in MANAGE_TOOL_NAMES]
+        # the live session's agent lost write/edit (manage + memory tools are always present)
+        base = [t["name"] for t in self.explicit.agent.tools if t["name"] not in _ALWAYS_TOOLS]
         self.assertEqual(base, ["read"])
         # ...and the next request actually carries only that tool
         self.explicit.agent.use_tools(build_tools(["read", "bash"]))
@@ -644,7 +648,7 @@ class WebTest(unittest.TestCase):
         self.assertEqual(_post(self.port, "/api/settings", {"tools": "read"})[0], 400)
         self.assertEqual(_post(self.port, "/api/settings", {"tools": ["read", "rm-rf"]})[0], 400)
         self.assertEqual(_post(self.port, "/api/settings", {"tools": []})[1]["settings"]["tools"], [])
-        base = [t for t in self.explicit.agent.tools if t["name"] not in MANAGE_TOOL_NAMES]
+        base = [t for t in self.explicit.agent.tools if t["name"] not in _ALWAYS_TOOLS]
         self.assertEqual(base, [])
 
     def test_settings_test_endpoint_uses_the_saved_config(self):

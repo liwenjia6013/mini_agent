@@ -20,6 +20,7 @@ import uuid
 from .approval import Approval
 from .core import DEFAULT_SYSTEM_PROMPT, Agent
 from . import group_state as group_state_mod
+from . import memory as memory_mod
 from . import skills as skills_mod
 from . import work_tools as work_tools_mod
 
@@ -112,6 +113,9 @@ def upsert_bot(base_dir: str, body: dict) -> tuple[dict, list[dict]]:
             "system_prompt": str(body.get("system_prompt") or ""),
             "color": body.get("color") if body.get("color") in BOT_COLORS else _pick_color(bots),
             "skills": _normalize_skills(body.get("skills")),
+            "model": str(body.get("model") or "").strip(),
+            "effort": str(body.get("effort") or "").strip(),
+            "work_dir": str(body.get("work_dir") or "").strip(),
             "created": time.time(),
         }
         bots.append(bot)
@@ -131,6 +135,12 @@ def upsert_bot(base_dir: str, body: dict) -> tuple[dict, list[dict]]:
             bot["color"] = body["color"]
         if "skills" in body:
             bot["skills"] = _normalize_skills(body["skills"])
+        if "model" in body:
+            bot["model"] = str(body["model"] or "").strip()
+        if "effort" in body:
+            bot["effort"] = str(body["effort"] or "").strip()
+        if "work_dir" in body:
+            bot["work_dir"] = str(body["work_dir"] or "").strip()
     _save_bots(base_dir, bots)
     return bot, bots
 
@@ -195,18 +205,21 @@ def _group_preamble(bot: dict, member_names: dict) -> str:
     )
 
 
-def build_member_messages(bot: dict, member_names: dict, events: list[dict], skill_block_text: str = "") -> list[dict]:
+def build_member_messages(bot: dict, member_names: dict, events: list[dict],
+                          skill_block_text: str = "", memory_block_text: str = "") -> list[dict]:
     """Rebuild one bot's view of the shared transcript (before the current user message).
 
     bot: {id, name, role, system_prompt, skills}. member_names: {bot_id: name}.
     events: group events up to (not including) the current user message.
-    skill_block_text: optional "# Available skills" block injected into the system prompt.
+    skill_block_text / memory_block_text: optional blocks injected into the system prompt.
     Own speeches -> assistant; other members' -> user with a `[name] ` prefix.
     """
     persona = (bot.get("system_prompt") or "").strip() or DEFAULT_SYSTEM_PROMPT
     system = f"{persona}\n\n{_group_preamble(bot, member_names)}"
     if skill_block_text:
         system += "\n\n" + skill_block_text
+    if memory_block_text:
+        system += "\n\n" + memory_block_text
     messages = [{"role": "system", "content": system}]
 
     speaker = None
@@ -518,17 +531,28 @@ class GroupSession:
         bot_skills = [str(s) for s in (bot.get("skills") or [])]
         skills_dir = os.path.join(self.base_dir, "skills")
         skill_block_text = skills_mod.skill_block_for(bot_skills, skills_dir) if bot_skills else ""
+        memory = memory_mod.Memory(self.base_dir)
+        memory_block_text = memory.block([("own", bot["id"]), ("group", self.id), ("team", "")])
         # Filter out any global skill tool, then give this bot only its own (restricted) one.
         tools = [t for t in run_context["tools"] if t.get("name") != "skill"]
         if bot_skills:
             tools.append(skills_mod.create_skill_tool(skills_dir, allowed=bot_skills))
-        # Group collaboration + work tools are for group members only (never the main agent).
+        # Group collaboration + work + memory tools are for group members only (never the main agent).
         tools += group_state_mod.build_group_state_tools(self._state_snapshot, self._set_state)
         tools += self._build_work_tools(bot, member_names, outbox if outbox is not None else [])
+        tools += memory_mod.build_memory_tools(memory, bot["id"], self.id, {"own", "group", "team"})
+
+        # per-bot overrides: copy the shared model dict (never mutate it), then apply model /
+        # reasoning_effort / work_dir when the bot sets them.
+        model = dict(run_context["model"])
+        if bot.get("model"):
+            model["model"] = bot["model"]
+        if bot.get("effort"):
+            model["reasoning_effort"] = bot["effort"]
 
         agent = Agent(
-            model=run_context["model"],
-            cwd=self.cwd,
+            model=model,
+            cwd=bot.get("work_dir") or self.cwd,
             approve=self._approve,
             max_turns=int(run_context["max_turns"]),
             system_prompt=bot.get("system_prompt") or DEFAULT_SYSTEM_PROMPT,
@@ -536,7 +560,7 @@ class GroupSession:
             context_window=int(run_context["context_window"]),
             summarize=bool(run_context["summarize"]),
         )
-        agent.messages = build_member_messages(bot, member_names, history, skill_block_text)
+        agent.messages = build_member_messages(bot, member_names, history, skill_block_text, memory_block_text)
         self._current_agent = agent
         text_parts: list[str] = []
         reply = ""
