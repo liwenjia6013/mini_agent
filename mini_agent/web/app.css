@@ -812,3 +812,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
   padding: 3px 10px; margin: 0 0 8px;
 }
 .work-note-text { color: var(--text-muted); overflow-wrap: anywhere; }
+.work-qa {
+  display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap;
+  font: 11.5px/1.6 var(--ui); color: var(--text-dim);
+  border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 10px; margin: 0 0 8px; background: var(--tool-bg);
+}
+.work-qa-label { font: 600 11px/1 var(--mono); }
+.work-qa.question .work-qa-label { color: var(--warn); }
+.work-qa.answer .work-qa-label { color: var(--verb); }
+.work-qa-text { color: var(--text-muted); overflow-wrap: anywhere; }

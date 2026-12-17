@@ -256,7 +256,7 @@ class WorkSchedulingTest(unittest.TestCase):
         bots = [{"id": "b_aaaaaaaa", "name": "甲"}, {"id": "b_bbbbbbbb", "name": "乙"}]
         calls = []
 
-        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None):
+        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None, work_id=None):
             calls.append((bot["id"], prompt))
             if bot["id"] == "b_aaaaaaaa" and "回报" not in prompt:
                 w = gs._create_work("b_aaaaaaaa", "甲", "b_bbbbbbbb", "乙", "写报告")
@@ -285,7 +285,7 @@ class WorkSchedulingTest(unittest.TestCase):
         bots = [{"id": "b_aaaaaaaa", "name": "甲"}, {"id": "b_bbbbbbbb", "name": "乙"}]
         calls = []
 
-        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None):
+        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None, work_id=None):
             calls.append(bot["id"])
             if bot["id"] == "b_aaaaaaaa":
                 w = gs._create_work("b_aaaaaaaa", "甲", "b_bbbbbbbb", "乙", "写报告")
@@ -306,7 +306,7 @@ class WorkSchedulingTest(unittest.TestCase):
         bots = [{"id": "b_aaaaaaaa", "name": "甲"}, {"id": "b_bbbbbbbb", "name": "乙"}]
         calls = []
 
-        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None):
+        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None, work_id=None):
             calls.append(bot["id"])
             if bot["id"] == "b_aaaaaaaa" and "回报" not in prompt:
                 w = gs._create_work("b_aaaaaaaa", "甲", "b_bbbbbbbb", "乙", "写报告")
@@ -327,7 +327,7 @@ class WorkSchedulingTest(unittest.TestCase):
         bots = [{"id": "b_a", "name": "甲"}, {"id": "b_b", "name": "乙"}, {"id": "b_c", "name": "丙"}]
         calls = []
 
-        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None):
+        def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None, work_id=None):
             calls.append((bot["id"], prompt))
             if bot["id"] == "b_a" and "回报" not in prompt:
                 for to_id, name in (("b_b", "乙"), ("b_c", "丙")):

@@ -11,10 +11,13 @@ import json
 __all__ = ["build_work_tools"]
 
 
-def build_work_tools(self_bot, resolve, create_work, cancel_work, note, outbox) -> list[dict]:
+def build_work_tools(self_bot, resolve, create_work, cancel_work, note, outbox,
+                     work_id=None, ask_back=None, answer_work=None) -> list[dict]:
     """self_bot: {id, name}. resolve(ref)->(id,name)|None. create_work(from_id,from_name,
     to_id,to_name,goal)->work dict. cancel_work(id, from_id)->(ok, msg). note(...)->None.
-    outbox: list the delegate_work tool appends to (drained by the run scheduler)."""
+    outbox: list the delegate_work/answer_work tools append to (drained by the scheduler).
+    work_id: the work this run is executing (None = not a work turn), for ask_back.
+    ask_back(work_id, question)->None; answer_work(work_id, answer)->(ok, msg)."""
 
     def _delegate(args, ctx):
         to = str(args.get("to") or "").strip()
@@ -51,6 +54,25 @@ def build_work_tools(self_bot, resolve, create_work, cancel_work, note, outbox) 
         tid, tname = target
         note(self_bot["id"], self_bot["name"], tid, tname, text)
         return {"content": f"已给 {tname} 留了便条"}
+
+    def _ask(args, ctx):
+        if work_id is None:
+            return {"content": "当前没有在执行工单，无法 ask_back", "isError": True}
+        q = str(args.get("question") or "").strip()
+        if not q:
+            return {"content": "ask_back 需要 question", "isError": True}
+        ask_back(work_id, q)
+        return {"content": json.dumps({"id": work_id, "question": q}, ensure_ascii=False)}
+
+    def _answer(args, ctx):
+        wid = str(args.get("work_id") or "").strip()
+        ans = str(args.get("answer") or "").strip()
+        if not wid or not ans:
+            return {"content": "answer_work 需要 work_id 和 answer", "isError": True}
+        ok, msg = answer_work(wid, ans)
+        if not ok:
+            return {"content": msg, "isError": True}
+        return {"content": msg}
 
     return [
         {
@@ -93,5 +115,36 @@ def build_work_tools(self_bot, resolve, create_work, cancel_work, note, outbox) 
                 "required": ["to", "note"],
             },
             "execute": _note,
+        },
+        {
+            "name": "ask_back",
+            "description": (
+                "执行工单时向发起者问一个阻塞性问题，工单进入等待。"
+                "只能在正在执行某个工单的回合调用；question 是要问的问题。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "要问发起者的问题"},
+                },
+                "required": ["question"],
+            },
+            "execute": _ask,
+        },
+        {
+            "name": "answer_work",
+            "description": (
+                "回答工单执行者 ask_back 的问题，让其继续完成工单。"
+                "work_id 是工单 id（如 W1），answer 是你的回答。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "work_id": {"type": "string", "description": "工单 id（W1、W2…）"},
+                    "answer": {"type": "string", "description": "回答内容"},
+                },
+                "required": ["work_id", "answer"],
+            },
+            "execute": _answer,
         },
     ]

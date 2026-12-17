@@ -330,6 +330,14 @@ class GroupSession:
                 if ev["id"] in self.works:
                     self.works[ev["id"]]["status"] = ev.get("status", "done")
                     self.works[ev["id"]]["result"] = ev.get("result", "")
+            elif ev.get("type") == "work_question":
+                if ev["id"] in self.works:
+                    self.works[ev["id"]]["status"] = "waiting"
+                    self.works[ev["id"]]["question"] = ev.get("question", "")
+            elif ev.get("type") == "work_answer":
+                if ev["id"] in self.works:
+                    self.works[ev["id"]]["status"] = "open"
+                    self.works[ev["id"]]["answer"] = ev.get("answer", "")
 
     # ------------------------------------------------------- collaboration state
     def _state_snapshot(self) -> dict:
@@ -378,11 +386,29 @@ class GroupSession:
         self.record({"type": "work_end", "id": work_id, "status": status, "result": result,
                      "by": by_id, "by_name": by_name})
 
+    def _ask_work(self, work_id: str, from_id: str, from_name: str, question: str) -> None:
+        w = self.works.get(work_id)
+        if w is None:
+            return
+        w["status"] = "waiting"
+        w["question"] = question
+        self.record({"type": "work_question", "id": work_id, "from": from_id, "from_name": from_name,
+                     "to": w["from"], "to_name": w.get("from_name", ""), "question": question})
+
+    def _answer_work(self, work_id: str, from_id: str, from_name: str, answer: str) -> None:
+        w = self.works.get(work_id)
+        if w is None:
+            return
+        w["status"] = "open"
+        w["answer"] = answer
+        self.record({"type": "work_answer", "id": work_id, "from": from_id, "from_name": from_name,
+                     "answer": answer})
+
     def _note_bot(self, from_id: str, from_name: str, to_id: str, to_name: str, text: str) -> None:
         self.record({"type": "bot_note", "from": from_id, "from_name": from_name,
                      "to": to_id, "to_name": to_name, "text": text})
 
-    def _build_work_tools(self, bot: dict, member_names: dict, outbox: list) -> list[dict]:
+    def _build_work_tools(self, bot: dict, member_names: dict, outbox: list, work_id=None) -> list[dict]:
         def resolve(ref):
             return self._resolve_member(ref, member_names)
 
@@ -395,7 +421,7 @@ class GroupSession:
                 return False, f"找不到工单：{work_id}"
             if w["from"] != from_id:
                 return False, f"只有发起者能取消工单 {work_id}"
-            if w["status"] != "open":
+            if w["status"] not in ("open", "waiting"):
                 return False, f"工单 {work_id} 已结束"
             self._finish_work(work_id, "cancelled", "", from_id, bot["name"])
             return True, f"已取消工单 {work_id}"
@@ -403,7 +429,22 @@ class GroupSession:
         def note(from_id, from_name, to_id, to_name, text):
             self._note_bot(from_id, from_name, to_id, to_name, text)
 
-        return work_tools_mod.build_work_tools(bot, resolve, create_work, cancel_work, note, outbox)
+        def ask(wid, question):
+            self._ask_work(wid, bot["id"], bot["name"], question)
+
+        def answer(wid, ans):
+            w = self.works.get(wid)
+            if w is None:
+                return False, f"找不到工单：{wid}"
+            if w["status"] != "waiting":
+                return False, f"工单 {wid} 不在等待回答状态"
+            if w["from"] != bot["id"]:
+                return False, f"只有发起者能回答工单 {wid}"
+            self._answer_work(wid, bot["id"], bot["name"], ans)
+            return True, f"已回答工单 {wid}"
+
+        return work_tools_mod.build_work_tools(bot, resolve, create_work, cancel_work, note, outbox,
+                                               work_id=work_id, ask_back=ask, answer_work=answer)
 
     # ------------------------------------------------------------------ state
     def info(self) -> dict:
@@ -475,14 +516,17 @@ class GroupSession:
                     bot = bots_by_id.get(bot_id)
                     if bot is None:
                         continue
-                    # a cancelled work's execution slot is skipped
+                    # a cancelled work's execution / answer slot is skipped
                     work_id = item.get("work_id")
+                    answer_for = item.get("answer_for")
                     if work_id and self.works.get(work_id, {}).get("status") == "cancelled":
+                        continue
+                    if answer_for and self.works.get(answer_for, {}).get("status") == "cancelled":
                         continue
                     ran += 1
                     events = history if item["is_initial"] else list(self.events)
                     outbox: list = []
-                    reply = self._run_bot(bot, member_names, events, item["prompt"], run_context, outbox)
+                    reply = self._run_bot(bot, member_names, events, item["prompt"], run_context, outbox, work_id)
 
                     # delegate_work: enqueue each new work's target after this run
                     for w in outbox:
@@ -494,15 +538,35 @@ class GroupSession:
                                                     f"完成后把结果作为你的最终回复",
                                           "is_initial": False, "work_id": w["id"]})
 
-                    # if this run was executing a work, close it and report back to the originator
-                    if work_id and self.works.get(work_id, {}).get("status") == "open":
-                        w = self.works[work_id]
-                        self._finish_work(work_id, "done", reply, bot_id, bot["name"])
-                        # each work's report is a distinct message, so it must always enqueue
-                        # (do NOT dedupe on bot id: two works for the same originator are two reports)
-                        if w["from"] in bots_by_id:
-                            queue.append({"bot_id": w["from"],
-                                          "prompt": f"【工单 {work_id} 的回报】{bot['name']}：{reply}",
+                    # work execution round: asked → answer round; else finish + report
+                    if work_id:
+                        st = self.works.get(work_id, {}).get("status")
+                        if st == "open":
+                            w = self.works[work_id]
+                            self._finish_work(work_id, "done", reply, bot_id, bot["name"])
+                            if w["from"] in bots_by_id:
+                                queue.append({"bot_id": w["from"],
+                                              "prompt": f"【工单 {work_id} 的回报】{bot['name']}：{reply}",
+                                              "is_initial": False})
+                        elif st == "waiting":
+                            w = self.works[work_id]
+                            if w["from"] in bots_by_id:
+                                queue.append({"bot_id": w["from"], "answer_for": work_id,
+                                              "prompt": f"【工单 {work_id} · {bot['name']} 的问题】{w.get('question', '')}\n"
+                                                        f"请用 answer_work 回答，或直接回复。",
+                                              "is_initial": False})
+
+                    # answer round: originator answered (tool sets status open) or fallback (reply is the answer)
+                    if answer_for:
+                        w = self.works.get(answer_for)
+                        if w and w.get("status") == "waiting":
+                            # fallback: the originator's reply is the answer
+                            self._answer_work(answer_for, bot_id, bot["name"], reply)
+                            w = self.works.get(answer_for)
+                        if w and w.get("status") == "open" and w["to"] in bots_by_id:
+                            queue.append({"bot_id": w["to"], "work_id": answer_for,
+                                          "prompt": f"【工单 {answer_for} · {w['from_name']} 的回答】{w.get('answer', '')}\n"
+                                                    f"请继续完成工单，完成后把结果作为你的最终回复",
                                           "is_initial": False})
 
                     # @ relay (unchanged)
@@ -526,7 +590,7 @@ class GroupSession:
         return True
 
     def _run_bot(self, bot: dict, member_names: dict, history: list[dict],
-                 prompt: str, run_context: dict, outbox: list | None = None) -> str:
+                 prompt: str, run_context: dict, outbox: list | None = None, work_id: str | None = None) -> str:
         """Run one member and return its final reply text (all text_delta joined)."""
         bot_skills = [str(s) for s in (bot.get("skills") or [])]
         skills_dir = os.path.join(self.base_dir, "skills")
@@ -539,7 +603,7 @@ class GroupSession:
             tools.append(skills_mod.create_skill_tool(skills_dir, allowed=bot_skills))
         # Group collaboration + work + memory tools are for group members only (never the main agent).
         tools += group_state_mod.build_group_state_tools(self._state_snapshot, self._set_state)
-        tools += self._build_work_tools(bot, member_names, outbox if outbox is not None else [])
+        tools += self._build_work_tools(bot, member_names, outbox if outbox is not None else [], work_id)
         tools += memory_mod.build_memory_tools(memory, bot["id"], self.id, {"own", "group", "team"})
 
         # per-bot overrides: copy the shared model dict (never mutate it), then apply model /

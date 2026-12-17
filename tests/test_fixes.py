@@ -146,7 +146,7 @@ class GroupStartFixTest(unittest.TestCase):
             gs = groups_mod.GroupSession(base, "g_12345678", "g", "/tmp", ["b_aaaaaaaa"], created=1.0)
             seen: list[str] = []
 
-            def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None):
+            def fake_run_bot(bot, member_names, history, prompt, run_context, outbox=None, work_id=None):
                 seen.append(bot["id"])
                 return ""
 
