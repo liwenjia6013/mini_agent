@@ -22,9 +22,10 @@ sys.path.insert(0, TESTS)
 from mini_agent import build_tools, web, web_server  # noqa: E402
 from mini_agent.manage_tools import MANAGE_TOOL_NAMES  # noqa: E402
 from mini_agent.memory import MEMORY_TOOL_NAMES  # noqa: E402
+from mini_agent.schedule import SCHEDULE_TOOL_NAMES  # noqa: E402
 
 # tools the main agent always carries, regardless of the 7-tool settings switches
-_ALWAYS_TOOLS = set(MANAGE_TOOL_NAMES) | set(MEMORY_TOOL_NAMES)
+_ALWAYS_TOOLS = set(MANAGE_TOOL_NAMES) | set(MEMORY_TOOL_NAMES) | set(SCHEDULE_TOOL_NAMES)
 
 from test_mini_agent import FakeLLM, _delta  # noqa: E402
 

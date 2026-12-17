@@ -939,6 +939,7 @@ async function openSettings() {
     setNote(String(err.message || err), "bad");
   }
   loadSkills();
+  loadSchedules();
   settingsOpen = true;
   $("drawer").hidden = false;
   $("setApiKey").focus({ preventScroll: true });
@@ -1248,6 +1249,89 @@ function wireSkills() {
     const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
     if (f) uploadSkill(f, false);
   });
+}
+
+/* ------------------------------------------------------------- schedules */
+
+let schedulesList = [];
+
+function fmtNextRun(ts) {
+  if (ts == null || ts === "") return "—";
+  if (typeof ts === "string") return ts;
+  const d = new Date(ts * 1000);
+  return Number.isNaN(d.getTime()) ? String(ts) : d.toLocaleString();
+}
+
+function setSchedNote(text, kind) {
+  const el = $("schedNote");
+  el.textContent = text || "";
+  el.className = `sched-note${kind ? ` ${kind}` : ""}`;
+  el.hidden = !text;
+}
+
+function renderSchedules(schedules) {
+  schedulesList = schedules;
+  const box = $("schedList");
+  box.textContent = "";
+  if (!schedules.length) {
+    const empty = document.createElement("div");
+    empty.className = "sched-empty";
+    empty.textContent = "还没有定时任务（可在主 agent 对话里创建）";
+    box.appendChild(empty);
+    return;
+  }
+  for (const s of schedules) {
+    const item = document.createElement("div");
+    item.className = "sched-item" + (s.enabled ? "" : " off");
+    item.innerHTML =
+      '<div class="sched-main">' +
+      `<div class="sched-title">${esc(s.title || s.prompt || "")}</div>` +
+      `<div class="sched-meta">${s.enabled ? "启用" : "已暂停"} · 下次 ${fmtNextRun(s.next_run)}</div>` +
+      '</div>' +
+      '<button class="btn sched-toggle" type="button"></button>' +
+      '<button class="sched-del" title="删除" aria-label="删除这个定时任务">×</button>';
+    item.querySelector(".sched-toggle").textContent = s.enabled ? "暂停" : "恢复";
+    item.querySelector(".sched-toggle").onclick = () => toggleSchedule(s.id, !s.enabled);
+    item.querySelector(".sched-del").onclick = () => deleteSchedule(s.id);
+    box.appendChild(item);
+  }
+}
+
+async function loadSchedules() {
+  try {
+    const data = await api("/api/schedules");
+    renderSchedules(data.schedules || []);
+  } catch (err) {
+    setSchedNote(`加载定时任务失败：${err.message || err}`, "bad");
+    const box = $("schedList");
+    box.textContent = "";
+    const retry = document.createElement("button");
+    retry.className = "btn";
+    retry.textContent = "重试";
+    retry.onclick = () => { setSchedNote(""); loadSchedules(); };
+    box.appendChild(retry);
+  }
+}
+
+async function toggleSchedule(id, enabled) {
+  setSchedNote("");
+  try {
+    await api("/api/schedules/toggle", { id, enabled });
+    await loadSchedules();
+  } catch (err) {
+    setSchedNote(String(err.message || err), "bad");
+  }
+}
+
+async function deleteSchedule(id) {
+  if (!confirm("删除这个定时任务？")) return;
+  setSchedNote("");
+  try {
+    await api("/api/schedules/delete", { id });
+    await loadSchedules();
+  } catch (err) {
+    setSchedNote(String(err.message || err), "bad");
+  }
 }
 
 /* ------------------------------------------------------- context compression */

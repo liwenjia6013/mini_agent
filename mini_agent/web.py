@@ -41,6 +41,7 @@ from .approval import Approval as _Approval
 from . import groups as groups_mod
 from . import manage_tools as manage_tools_mod
 from . import memory as memory_mod
+from . import schedule as schedule_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -304,18 +305,61 @@ def _memory_tools() -> list[dict]:
     return memory_mod.build_memory_tools(_memory(), "main", None, {"own", "team"})
 
 
-def _session_tools(base_tools: list[dict]) -> list[dict]:
-    """The main (single-chat) agent's tool surface: base + skill tool + manage + memory."""
-    return _effective_tools(base_tools) + _manage_tools() + _memory_tools()
+def _schedules() -> schedule_mod.ScheduleStore:
+    return schedule_mod.ScheduleStore(_groups_base())
+
+
+def _schedule_tools(session_id: str | None) -> list[dict]:
+    return schedule_mod.build_schedule_tools(_schedules(), session_id or "")
+
+
+def _session_tools(base_tools: list[dict], session_id: str | None = None) -> list[dict]:
+    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule."""
+    return _effective_tools(base_tools) + _manage_tools() + _memory_tools() + _schedule_tools(session_id)
 
 
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
     """Recompose the system prompt and tool list. A running turn picks the new value up
     on its next model call — the run itself is never interrupted."""
     session.agent.system_prompt = base_prompt
-    session.agent.use_tools(_session_tools(base_tools))
+    session.agent.use_tools(_session_tools(base_tools, session.id))
     if session.agent.messages:
         session.agent.messages[0]["content"] = _effective_prompt(base_prompt)
+
+
+# ------------------------------------------------------------------- scheduler
+_scheduler_started = False
+_scheduler_lock = threading.Lock()
+
+
+def _fire_scheduled(task: dict) -> bool:
+    """Deliver a due task's prompt into its target session. Returns True when it fired."""
+    session = _get_session(task.get("target"))
+    if session is None:
+        # target session is gone: disable the task so it doesn't keep missing
+        _schedules().toggle(task["id"], False)
+        return False
+    return session.start(task.get("prompt", ""))
+
+
+def _start_scheduler(interval: float = 10.0) -> None:
+    """Idempotent: one background daemon thread ticks the schedule store every `interval`s."""
+    global _scheduler_started
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        _scheduler_started = True
+
+    def loop() -> None:
+        store = _schedules()
+        while True:
+            try:
+                store.tick(time.time(), _fire_scheduled)
+            except Exception:  # noqa: BLE001 - a tick failure must not kill the scheduler
+                pass
+            time.sleep(interval)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def _apply_skills() -> None:
@@ -380,7 +424,7 @@ class Session:
             approve=self._approve,
             max_turns=int(config["max_turns"]),
             system_prompt=_effective_prompt(config["system_prompt"]),
-            tools=_session_tools(build_tools(config["tools"])),
+            tools=_session_tools(build_tools(config["tools"]), self.id),
             context_window=int(config["context_window"]),
             summarize=bool(config["summarize"]),
         )
@@ -776,6 +820,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/skills": self._get_skills,
             "/api/skills/read": self._get_skills_read,
             "/api/bots": self._get_bots,
+            "/api/schedules": self._get_schedules,
             "/api/groups": self._get_groups,
             "/api/groups/get": self._get_group_get,
             "/api/groups/events": self._get_group_events,
@@ -847,6 +892,23 @@ class Handler(BaseHTTPRequestHandler):
     def _get_bots(self, query) -> None:
         return self._json({"bots": groups_mod.load_bots(_groups_base())})
 
+    def _get_schedules(self, query) -> None:
+        return self._json({"schedules": _schedules().list()})
+
+    def _post_schedules_toggle(self, body) -> None:
+        sid = str(body.get("id") or "").strip()
+        enabled = bool(body.get("enabled"))
+        t = _schedules().toggle(sid, enabled)
+        if t is None:
+            return self._json({"error": f"找不到定时任务：{sid}", "code": "not_found"}, 404)
+        return self._json({"ok": True, "schedule": t})
+
+    def _post_schedules_delete(self, body) -> None:
+        sid = str(body.get("id") or "").strip()
+        if not _schedules().delete(sid):
+            return self._json({"error": f"找不到定时任务：{sid}", "code": "not_found"}, 404)
+        return self._json({"ok": True})
+
     def _get_groups(self, query) -> None:
         with _groups_lock:
             live_infos = [g.info() for g in _groups.values()]
@@ -898,6 +960,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/skills/delete": self._post_skills_delete,
             "/api/bots": self._post_bots,
             "/api/bots/delete": self._post_bots_delete,
+            "/api/schedules/toggle": self._post_schedules_toggle,
+            "/api/schedules/delete": self._post_schedules_delete,
             "/api/groups": self._post_groups,
             "/api/groups/update": self._post_groups_update,
             "/api/groups/delete": self._post_groups_delete,

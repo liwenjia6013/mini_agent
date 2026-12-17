@@ -40,6 +40,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, cwd: str | None = None) -> 
     _web._scan_groups()
     _web.skills_mod.list_skills(_web._skills_dir(), _web._skills_state_path())  # log invalid skills at boot
     _web._open_initial_session()
+    _web._start_scheduler()  # idempotent: one daemon thread, no matter how often serve() is called
     server = ThreadingHTTPServer((host, port), _web.Handler)
     server.daemon_threads = True
     return server

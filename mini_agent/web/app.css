@@ -822,3 +822,29 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .work-qa.question .work-qa-label { color: var(--warn); }
 .work-qa.answer .work-qa-label { color: var(--verb); }
 .work-qa-text { color: var(--text-muted); overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------- schedules */
+.sched-list { display: flex; flex-direction: column; gap: 6px; }
+.sched-empty { font: 12px/1.6 var(--ui); color: var(--text-dim); padding: 4px 2px; }
+.sched-item {
+  display: flex; align-items: center; gap: 10px;
+  border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; background: var(--tool-bg);
+}
+.sched-item.off { opacity: .6; }
+.sched-main { flex: 1; min-width: 0; }
+.sched-title {
+  font: 600 12.5px/1.4 var(--mono); color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sched-meta { font: 10.5px/1.4 var(--mono); color: var(--text-dim); }
+.sched-toggle { flex: 0 0 auto; padding: 4px 9px; font-size: 12px; }
+.sched-del {
+  flex: 0 0 auto; border: 0; background: transparent; color: var(--text-dim);
+  font-size: 16px; line-height: 1; padding: 2px 5px; opacity: 0; border-radius: 6px;
+}
+.sched-item:hover .sched-del, .sched-del:focus-visible { opacity: 1; }
+.sched-del:hover { color: var(--danger); }
+@media (hover: none) { .sched-del { opacity: 1; } }
+.sched-note { font: 11.5px/1.6 var(--mono); color: var(--text-dim); margin-top: 10px; overflow-wrap: anywhere; }
+.sched-note[hidden] { display: none; }
+.sched-note.bad { color: var(--danger); }
