@@ -22,6 +22,7 @@ from .core import DEFAULT_SYSTEM_PROMPT, Agent
 from . import group_state as group_state_mod
 from . import jobs as jobs_mod
 from . import memory as memory_mod
+from . import mcp as mcp_mod
 from . import skills as skills_mod
 from . import work_tools as work_tools_mod
 from . import webtools as webtools_mod
@@ -609,6 +610,7 @@ class GroupSession:
         tools += memory_mod.build_memory_tools(memory, bot["id"], self.id, {"own", "group", "team"})
         tools += jobs_mod.build_job_tools()
         tools += webtools_mod.build_web_tools()
+        tools += mcp_mod.build_mcp_tools(self.base_dir)
 
         # per-bot overrides: copy the shared model dict (never mutate it), then apply model /
         # reasoning_effort / work_dir when the bot sets them.

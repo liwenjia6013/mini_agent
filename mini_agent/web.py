@@ -44,6 +44,7 @@ from . import memory as memory_mod
 from . import schedule as schedule_mod
 from . import jobs as jobs_mod
 from . import webtools as webtools_mod
+from . import mcp as mcp_mod
 from . import skills as skills_mod
 
 __all__ = ["Session"]
@@ -316,9 +317,10 @@ def _schedule_tools(session_id: str | None) -> list[dict]:
 
 
 def _session_tools(base_tools: list[dict], session_id: str | None = None) -> list[dict]:
-    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web."""
+    """The main (single-chat) agent's tool surface: base + skill + manage + memory + schedule + jobs + web + mcp."""
     return (_effective_tools(base_tools) + _manage_tools() + _memory_tools()
-            + _schedule_tools(session_id) + jobs_mod.build_job_tools() + webtools_mod.build_web_tools())
+            + _schedule_tools(session_id) + jobs_mod.build_job_tools() + webtools_mod.build_web_tools()
+            + mcp_mod.build_mcp_tools(_groups_base()))
 
 
 def _rebuild_agent_surface(session, base_prompt: str, base_tools: list[dict]) -> None:
